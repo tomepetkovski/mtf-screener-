@@ -1516,6 +1516,76 @@ def volume_nodes(df, bins=40, top=3):
             break
     return nodes          # first = POC
 
+# ── News feed: Yahoo Finance search API (no key) + Finnhub general news (with key) ──
+def _yf_news_sym(sym, is_stocks):
+    """App symbol -> Yahoo query (crypto USDT pairs -> BASE-USD)."""
+    if is_stocks:
+        return sym
+    s = sym.upper()
+    for suf in ("USDT", "USDC", "USD"):
+        if s.endswith(suf) and len(s) > len(suf):
+            return s[:-len(suf)] + "-USD"
+    return s + "-USD"
+
+def _news_row(query, it):
+    ts = it.get("providerPublishTime") or it.get("datetime") or 0
+    try:
+        ts = float(ts)
+    except Exception:
+        ts = 0
+    age_min = max(0.0, (time.time() - ts) / 60) if ts else 1e9
+    age = (f"{int(age_min)}m" if age_min < 60 else
+           f"{int(age_min / 60)}h" if age_min < 1440 else f"{int(age_min / 1440)}d")
+    return {"Symbol": query, "Age": age, "_ts": ts,
+            "Headline": it.get("title") or it.get("headline") or "",
+            "Source": it.get("publisher") or it.get("source") or "",
+            "Link": it.get("link") or it.get("url") or ""}
+
+def yahoo_news(query, n=6):
+    """Latest headlines for a Yahoo symbol/term via the public search API. Cached 15 min."""
+    def _f():
+        d = fetch(YH, "/v1/finance/search",
+                  {"q": query, "quotesCount": 0, "newsCount": n, "enableFuzzyQuery": "false"})
+        return [_news_row(query, it) for it in (d or {}).get("news", [])[:n]]
+    return _ttl(("__yn__", query), 900, _f) or []
+
+def finnhub_news(category, key, n=30):
+    """Finnhub general/crypto news list (needs the API key). Cached 15 min."""
+    if not key:
+        return []
+    def _f():
+        d = fetch(FH, "/api/v1/news", {"category": category, "token": key})
+        return [_news_row(category, it) for it in (d or [])[:n]]
+    return _ttl(("__fn__", category), 900, _f) or []
+
+def news_feed(symbols, market, fh_key="", market_news=True, per_symbol=6):
+    """Rolling news feed: market headlines + latest news per symbol, newest first."""
+    is_stocks = market == "stocks"
+    rows, seen = [], set()
+
+    def add(rs):
+        for r in rs:
+            k = (r["Headline"], r["Link"])
+            if r["Headline"] and k not in seen:
+                seen.add(k)
+                rows.append(r)
+
+    if market_news:
+        if is_stocks and fh_key:
+            add(finnhub_news("general", fh_key))
+        else:
+            bench = ["SPY", "QQQ", "DIA"] if is_stocks else ["BTC-USD", "ETH-USD", "SOL-USD"]
+            for q in bench:
+                add(yahoo_news(q, 5))
+    syms = [_yf_news_sym(s, is_stocks) for s in symbols[:12]]
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for rs in ex.map(lambda q: yahoo_news(q, per_symbol), syms):
+            add(rs)
+    if not rows:
+        return pd.DataFrame(columns=["Symbol", "Age", "_ts", "Headline", "Source", "Link"])
+    return (pd.DataFrame(rows).sort_values("_ts", ascending=False)
+            .drop(columns="_ts").reset_index(drop=True))
+
 # ── NEW: Signal journal (SQLite) — log MATCH signals, resolve outcomes, grade-vs-win-rate ──
 _JCOLS = ["ts", "market", "src", "symbol", "tf", "direction", "bar_t", "entry", "sl", "tp1", "tp2", "tp3",
           "rr", "timeout", "conviction", "grade", "status", "parts", "extras", "feat"]
@@ -2940,7 +3010,8 @@ with st.expander("🎯 Readiness radar: setups about to flip (before they become
                    "Best setups: Check = with HTF bias, Ready high, lower-timeframe lanes arrowing up (longs) or down (shorts).")
         with st.expander("Copy as TradingView watchlist"):
             st.code(mr.tv_list(list(_rt["Symbol"]), market, data_src))
-t1, t2, t3, t4, t5, t6, t7, t8 = st.tabs(["✅ MATCH", "👀 WATCH", "All", "🎯 Trade planner", "📒 Journal", "🧪 Backtest", "🤖 AI model", "🧲 Pre-breakout radar"])
+t1, t2, t3, t4, t5, t6, t7, t8, t9 = st.tabs(["✅ MATCH", "👀 WATCH", "All", "🎯 Trade planner", "📒 Journal",
+                                            "🧪 Backtest", "🤖 AI model", "🧲 Pre-breakout radar", "📰 News"])
 for key, tab, data in (("match", t1, match), ("watch", t2, watch), ("all", t3, df)):
     with tab:
         if data.empty:
@@ -3343,3 +3414,34 @@ with t8:
                 st.dataframe(sm["by_accum"], width="content")
                 st.caption("Survivorship bias: the universe is today's liquid symbols, so absolute numbers are optimistic. "
                            "Compare COILED with baseline, not with zero. Below ~30 trades per row it is noise.")
+
+# ── News ───────────────────────────────────────────────────────
+with t9:
+    st.subheader("📰 Rolling news feed")
+    st.caption("Market headlines + latest news for your MATCH/WATCH symbols, newest first. Cached ~15 min "
+               "per symbol; the page auto-refresh (sidebar) rolls the feed forward.")
+    n_syms = st.slider("Symbols in feed", 3, 12, 8, key="nw_syms")
+    mkt_news = st.checkbox("Include market-wide headlines", True, key="nw_mkt")
+    pool = list(dict.fromkeys(list(match["Symbol"]) + list(watch["Symbol"])))[:n_syms]
+    if not pool and not mkt_news:
+        st.info("No MATCH/WATCH symbols right now.")
+    else:
+        with st.spinner("Fetching headlines..."):
+            try:
+                ndf = news_feed(pool, market, fh_key, mkt_news)
+            except Exception as e:
+                ndf = pd.DataFrame()
+                st.warning(f"News fetch failed: {e}")
+        if ndf.empty:
+            st.info("No headlines returned (rate limit or offline). Try again in a few minutes.")
+        else:
+            st.dataframe(
+                ndf[["Symbol", "Age", "Headline", "Source", "Link"]],
+                hide_index=True, width="stretch",
+                column_config={
+                    "Link": st.column_config.LinkColumn("Link", display_text="Open"),
+                    "Headline": st.column_config.TextColumn("Headline", width="large"),
+                })
+            st.caption(f"{len(ndf)} headlines · sources: Yahoo Finance search API"
+                       + (" + Finnhub" if (is_stocks and fh_key) else "")
+                       + ". News is informational only - it is not part of the signal scoring.")

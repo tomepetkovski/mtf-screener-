@@ -1,10 +1,13 @@
 import json
 import os
 import random
+import re
 import sqlite3
 import threading
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from functools import partial
 from urllib.parse import quote
 
@@ -151,7 +154,8 @@ class _Limiter:
 
 # requests per second per host family: raise a number if scans get too slow, lower it if symbols are dropped
 _LIMITS = (("okx.com", _Limiter(15)), ("bybit.com", _Limiter(40)), ("bytick.com", _Limiter(40)),
-           ("binance.vision", _Limiter(30)), ("yahoo.com", _Limiter(25)))
+           ("binance.vision", _Limiter(30)), ("yahoo.com", _Limiter(25)),
+           ("news.google.com", _Limiter(8)))
 
 def _throttle(base):
     for key, lim in _LIMITS:
@@ -1184,6 +1188,8 @@ def conviction(ex, long, status, regime, macro_h=None):
         p["Crowd"] = -sg * 8 * clip(ex["_crowd"])
     if ok(ex.get("_rs")):                          # leaders for longs, laggards for shorts
         p["RelStr"] = sg * 8 * clip(ex["_rs"])
+    if ok(ex.get("_news")):                        # headline sentiment: good news helps longs, hurts shorts
+        p["News"] = 8 * clip(sg * ex["_news"])
     ed = ex.get("_ed")
     if ok(ed):                                     # gap risk hurts both directions
         p["Earnings"] = -20 if ed <= 1 else -10 if ed <= 3 else -3 if ed <= 7 else 0
@@ -1203,6 +1209,7 @@ DRIVER_HELP = {
     "Analyst": "Finnhub analyst consensus and trend",
     "Crowd": "Funding + long/short ratio: crowded in your direction = negative",
     "RelStr": "Return vs BTC / SPY over 1w and 4w",
+    "News": "Recent headline sentiment (lexicon on Yahoo news): positive helps longs, negative helps shorts",
     "Earnings": "Earnings within 7 days = gap risk through your SL",
     "Event": "Macro event (FOMC, CPI, ...) within 24h",
 }
@@ -1558,6 +1565,49 @@ def finnhub_news(category, key, n=30):
         return [_news_row(category, it) for it in (d or [])[:n]]
     return _ttl(("__fn__", category), 900, _f) or []
 
+def gnews_items(query, n=8):
+    """Google News RSS search: covers stocks AND crypto (Yahoo has no crypto news), no key.
+    Cached 15 min. Returns the same row shape as yahoo_news."""
+    def _f():
+        try:
+            _throttle("https://news.google.com")
+            r = requests.get("https://news.google.com/rss/search",
+                             params={"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"},
+                             headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+            r.raise_for_status()
+            items = ET.fromstring(r.text).findall(".//item")[:n]
+        except Exception:
+            return []
+        out = []
+        for it in items:
+            try:
+                ts = parsedate_to_datetime(it.findtext("pubDate") or "").timestamp()
+            except Exception:
+                ts = 0.0
+            age_min = max(0.0, (time.time() - ts) / 60) if ts else 1e9
+            age = (f"{int(age_min)}m" if age_min < 60 else
+                   f"{int(age_min / 60)}h" if age_min < 1440 else f"{int(age_min / 1440)}d")
+            title = it.findtext("title") or ""
+            src = it.findtext("source") or ""
+            if src and title.endswith(" - " + src):                    # strip " - Publisher" suffix
+                title = title[: -(len(src) + 3)]
+            out.append({"Symbol": query, "Age": age, "_ts": ts, "Headline": title,
+                        "Source": src, "Link": it.findtext("link") or ""})
+        return out
+    return _ttl(("__gn__", query), 900, _f) or []
+
+def symbol_news(sym, is_stocks, n=6):
+    """Per-symbol headlines: Yahoo first; Google News RSS fallback (crypto tickers have no Yahoo news)."""
+    items = yahoo_news(_yf_news_sym(sym, is_stocks), n)
+    if items:
+        return items
+    if is_stocks:
+        gq = sym
+    else:
+        base = re.sub(r"(USDT|USDC|USD)$", "", sym.upper())
+        gq = f"{base} crypto" if base else sym
+    return gnews_items(gq, n)
+
 def news_feed(symbols, market, fh_key="", market_news=True, per_symbol=6):
     """Rolling news feed: market headlines + latest news per symbol, newest first."""
     is_stocks = market == "stocks"
@@ -1574,17 +1624,153 @@ def news_feed(symbols, market, fh_key="", market_news=True, per_symbol=6):
         if is_stocks and fh_key:
             add(finnhub_news("general", fh_key))
         else:
-            bench = ["SPY", "QQQ", "DIA"] if is_stocks else ["BTC-USD", "ETH-USD", "SOL-USD"]
+            bench = ["SPY", "QQQ", "DIA"] if is_stocks else ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
             for q in bench:
-                add(yahoo_news(q, 5))
-    syms = [_yf_news_sym(s, is_stocks) for s in symbols[:12]]
+                add(symbol_news(q, is_stocks, 5))
     with ThreadPoolExecutor(max_workers=6) as ex:
-        for rs in ex.map(lambda q: yahoo_news(q, per_symbol), syms):
+        for rs in ex.map(lambda s: symbol_news(s, is_stocks, per_symbol), symbols[:12]):
             add(rs)
     if not rows:
         return pd.DataFrame(columns=["Symbol", "Age", "_ts", "Headline", "Source", "Link"])
     return (pd.DataFrame(rows).sort_values("_ts", ascending=False)
             .drop(columns="_ts").reset_index(drop=True))
+
+# ── News sentiment: weighted headline lexicon -> -1..1 (feeds conviction + journal) ────
+# Strong words that can re-rate a market (crash, surge, bankruptcy, ETF approval) carry
+# 2-3x the weight of weak ones (gain, rise, concern). Phrases ("beats estimates",
+# "rate cut", "SEC charges") override single words; negation flips the sign.
+_NEWS_W = {
+    # ── strong positive ──
+    "beat": 2.5, "beats": 2.5, "surge": 2.5, "surges": 2.5, "soar": 2.5, "soars": 2.5,
+    "soared": 2.5, "skyrocket": 3.0, "rally": 2.0, "rallies": 2.0, "jump": 2.0, "jumps": 2.0,
+    "spike": 2.0, "spikes": 2.0, "breakthrough": 2.5, "approval": 2.5, "approved": 2.5,
+    "upgrade": 2.0, "upgraded": 2.0, "upgrades": 2.0, "soaring": 2.0, "moon": 1.5,
+    # ── positive ──
+    "gain": 1.0, "gains": 1.0, "rise": 1.0, "rises": 1.0, "rising": 1.0, "higher": 1.0,
+    "growth": 1.2, "record": 1.5, "profit": 1.0, "profits": 1.0, "win": 1.0, "wins": 1.0,
+    "bullish": 1.5, "positive": 0.8, "boost": 1.0, "boosts": 1.0, "boosted": 1.0,
+    "expand": 1.0, "expands": 1.0, "expansion": 1.0, "outperform": 1.5, "strong": 0.8,
+    "buy": 1.0, "bought": 1.0, "raised": 0.8, "raise": 0.8, "hires": 0.8, "hiring": 0.8,
+    "innovation": 1.0, "partnership": 1.0, "deal": 0.8, "top": 0.8, "tops": 0.8,
+    # ── strong negative ──
+    "crash": -3.0, "crashes": -3.0, "crashed": -3.0, "plunge": -3.0, "plunges": -3.0,
+    "plunged": -3.0, "plummet": -3.0, "plummets": -3.0, "plummeted": -3.0,
+    "tumble": -2.5, "tumbles": -2.5, "tumbled": -2.5, "collapse": -3.0, "collapses": -3.0,
+    "collapsed": -3.0, "bankruptcy": -3.0, "bankrupt": -3.0, "fraud": -3.0,
+    "hack": -2.5, "hacked": -2.5, "hacking": -2.5, "exploit": -2.5, "exploited": -2.5,
+    "downgrade": -2.5, "downgraded": -2.5, "downgrades": -2.5, "selloff": -2.5,
+    "miss": -2.0, "misses": -2.0, "missed": -2.0,
+    "warning": -1.5, "warns": -1.5, "warned": -1.5, "recall": -2.0, "recalled": -2.0,
+    "lawsuit": -2.0, "sued": -2.0, "charges": -2.0, "charged": -2.0,
+    "investigation": -1.5, "probe": -1.5, "fine": -1.5, "fined": -1.5, "penalty": -2.0,
+    "liquidation": -2.5, "liquidated": -2.5, "layoffs": -2.0, "layoff": -2.0, "default": -2.5,
+    # ── negative ──
+    "fall": -1.0, "falls": -1.0, "fell": -1.0, "falling": -1.0, "drop": -1.0, "drops": -1.0,
+    "dropped": -1.0, "lower": -1.0, "loss": -1.0, "losses": -1.0, "bearish": -1.5,
+    "concern": -1.0, "concerns": -1.0, "fear": -1.0, "fears": -1.0, "risk": -0.8, "risky": -1.0,
+    "delay": -1.0, "delayed": -1.0, "weak": -1.0, "slump": -1.5, "slumps": -1.5,
+    "slide": -1.2, "slides": -1.2, "sink": -1.5, "sinks": -1.5, "cut": -1.0, "cuts": -1.0,
+    "cutting": -1.0, "negative": -1.0, "worried": -1.0, "worries": -1.0, "down": -0.5,
+    "sell": -1.2, "selling": -1.2, "bear": -1.5, "bears": -1.5,
+    # ── macro risk (pressures risk assets broadly) ──
+    "inflation": -1.0, "inflationary": -1.0, "recession": -2.0, "tariff": -1.0,
+    "tariffs": -1.0, "sanctions": -1.5, "war": -0.8, "shutdown": -1.0,
+}
+
+# multi-word patterns checked before single words (strongest signal wins the span)
+_NEWS_PHRASES = {
+    ("beats", "estimates"): 3.0, ("beats", "expectations"): 3.0, ("tops", "estimates"): 2.5,
+    ("tops", "expectations"): 2.5, ("beats", "street"): 2.5, ("tops", "forecasts"): 2.5,
+    ("misses", "estimates"): -3.0, ("missed", "estimates"): -3.0,
+    ("misses", "expectations"): -3.0, ("missed", "expectations"): -3.0,
+    ("misses", "forecasts"): -2.5, ("missed", "forecasts"): -2.5,
+    ("raises", "guidance"): 2.5, ("boosts", "guidance"): 2.0, ("lifts", "guidance"): 2.0,
+    ("cuts", "guidance"): -2.5, ("lowers", "guidance"): -2.0, ("withdraws", "guidance"): -2.5,
+    ("slashes", "guidance"): -2.5,
+    ("rate", "cut"): 1.5, ("rate", "cuts"): 1.5, ("rates", "cut"): 1.5,
+    ("rate", "hike"): -1.5, ("rates", "hike"): -1.5, ("fed", "cut"): 1.0, ("fed", "hike"): -1.0,
+    ("etf", "approval"): 2.5, ("etf", "approved"): 2.5, ("etf", "reject"): -2.5,
+    ("etf", "rejected"): -2.5, ("etf", "inflow"): 1.5, ("etf", "inflows"): 1.5,
+    ("etf", "outflow"): -1.5, ("etf", "outflows"): -1.5,
+    ("sec", "approves"): 1.5, ("sec", "approved"): 1.5, ("sec", "charges"): -2.5,
+    ("sec", "sues"): -2.5, ("sec", "lawsuit"): -2.5, ("sec", "settlement"): 0.5,
+    ("sec", "probe"): -1.5, ("sec", "investigation"): -1.5,
+    ("buy", "rating"): 1.5, ("sell", "rating"): -1.5, ("hold", "rating"): -0.3,
+    ("short", "squeeze"): 2.0, ("sell", "off"): -2.0, ("buy", "back"): 0.8,
+}
+
+_NEWS_TRIGRAMS = {
+    ("raises", "price", "target"): 1.5, ("cuts", "price", "target"): -1.5,
+    ("lowers", "price", "target"): -1.5, ("all", "time", "high"): 1.5,
+}
+
+# a negation within 3 tokens before a sentiment word flips its sign (x0.6)
+_NEWS_NEGATORS = {"not", "no", "never", "fails", "failed", "fail", "denies", "denied",
+                  "without", "unlikely", "hardly", "scarcely", "barely", "cannot", "cant",
+                  "isnt", "arent", "wasnt", "werent", "doesnt", "dont", "didnt", "wont",
+                  "shouldnt", "couldnt", "wouldnt"}
+
+def _negated(words, i):
+    return any(words[j] in _NEWS_NEGATORS for j in range(max(0, i - 3), i))
+
+def _headline_sent(text):
+    """(score -1..1, hit count) for one headline: weighted lexicon + phrases + negation
+    + emphasis (ALL-CAPS / '!'). Strong words dominate; a single 'crash' saturates the score."""
+    raw = text or ""
+    words = re.findall(r"[a-z]+", raw.lower())
+    if not words:
+        return 0.0, 0
+    score, hits, i, n = 0.0, 0, 0, len(words)
+    while i < n:
+        w = words[i]
+        span, s = 0, 0.0
+        if i + 2 < n and (w, words[i + 1], words[i + 2]) in _NEWS_TRIGRAMS:
+            span, s = 3, _NEWS_TRIGRAMS[(w, words[i + 1], words[i + 2])]
+        elif i + 1 < n and (w, words[i + 1]) in _NEWS_PHRASES:
+            span, s = 2, _NEWS_PHRASES[(w, words[i + 1])]
+        elif w in _NEWS_W:
+            span, s = 1, _NEWS_W[w]
+        if span:
+            if _negated(words, i):
+                s = -s * 0.6
+            score += s
+            hits += 1
+            i += span
+            continue
+        i += 1
+    if not hits:
+        return 0.0, 0
+    letters = [c for c in raw if c.isalpha()]
+    intensity = 1.0
+    if letters and sum(c.isupper() for c in letters) / len(letters) > 0.6:
+        intensity = 1.3                                   # ALL-CAPS headline = louder
+    intensity *= 1.0 + 0.15 * min(raw.count("!"), 3)      # '!!!' adds a bit more
+    return round(max(-1.0, min(1.0, (score / 3.0) * intensity)), 3), hits
+
+def news_sentiment(sym, is_stocks, n=6):
+    """(score -1..1, n_headlines, [top headlines]) from recent Yahoo headlines.
+    Newest items weigh most (the API returns newest first). None when no usable news."""
+    items = symbol_news(sym, is_stocks, n)
+    if not items:
+        return None
+    tot = wsum = 0.0
+    tops = []
+    for i, it in enumerate(items):
+        s, k = _headline_sent(it["Headline"])
+        if not k:
+            continue
+        w = 0.85 ** i                       # recency decay
+        tot += s * w
+        wsum += w
+        if len(tops) < 2 and abs(s) >= 1 / 3:
+            tops.append(it["Headline"][:90])
+    if not wsum:
+        return None
+    return round(max(-1.0, min(1.0, tot / wsum)), 3), len(items), tops
+
+def news_label(score, n):
+    ic = "🟢" if score > 0.15 else "🔴" if score < -0.15 else "⚪"
+    return f"{ic} {score:+.2f} ({n})"
 
 # ── NEW: Signal journal (SQLite) — log MATCH signals, resolve outcomes, grade-vs-win-rate ──
 _JCOLS = ["ts", "market", "src", "symbol", "tf", "direction", "bar_t", "entry", "sl", "tp1", "tp2", "tp3",
@@ -1631,7 +1817,7 @@ def journal_plan(cdf, long, live, atr_mult, rr):
             "bar_t": int(pd.Timestamp(d["t"].iloc[-1]).timestamp() * 1000)}
 
 def extras_json(ex, regime):
-    keys = ("Breakout", "Crash", "Flow", "OI", "Book", "Funding", "L/S", "Crowding", "Earnings", "Analyst", "Turn", "Graham", "GQ")
+    keys = ("Breakout", "Crash", "Flow", "OI", "Book", "Funding", "L/S", "Crowding", "Earnings", "Analyst", "Turn", "Graham", "GQ", "News")
     d = {k: ex.get(k) for k in keys if ex.get(k) is not None}
     for k in ("RS 1w %", "RS 4w %"):
         if ex.get(k) is not None:
@@ -1968,6 +2154,13 @@ def enrich_rows(market, src, syms, tf, n_break, vol_mult, live, oi_lb, fh_key, l
             if r4 is not None:
                 r1v = r1 if r1 is not None else r4 * 0.5
                 out["_rs"] = _clip(0.6 * r4 / scale + 0.4 * r1v / (scale / 2))
+        except Exception:
+            pass
+        try:                                         # news sentiment (Yahoo headlines, cached 15 min)
+            ns = news_sentiment(s, stocks)
+            if ns:
+                out["News"], out["_news"] = news_label(ns[0], ns[1]), ns[0]
+                out["_newstop"] = " | ".join(ns[2])
         except Exception:
             pass
         return s, out
@@ -2729,7 +2922,7 @@ if extras_on:
     except Exception:
         regime = None
     for col in ("Breakout", "Crash", "Flow", "OI", "Book", "Funding", "L/S", "Crowding",
-                "RS 1w %", "RS 4w %", "Earnings", "Analyst", "Turn", "Graham", "Graham V", "MoS %", "GQ", "GQ score", "Rev g %", "Flags"):
+                "RS 1w %", "RS 4w %", "Earnings", "Analyst", "Turn", "Graham", "Graham V", "MoS %", "GQ", "GQ score", "Rev g %", "Flags", "News"):
         if any(col in v for v in extra.values()):
             df[col] = df["Symbol"].map(lambda s, c=col: extra.get(s, {}).get(c))
     for col in ("Crash", "RS 1w %", "RS 4w %", "Graham V", "MoS %", "GQ score", "Rev g %"):
@@ -2942,7 +3135,7 @@ if "AI P(win)" in df.columns:
     cfg["AI P(win)"] = st.column_config.ProgressColumn("AI P(win)", min_value=0, max_value=100, format="%.0f%%")
     cfg["AI EV (R)"] = st.column_config.NumberColumn("AI EV (R)", format="%+.2f")
 for _c in ("Breakout", "Flow", "OI", "Book", "Funding", "L/S", "Crowding", "Earnings", "Analyst",
-               "RS 1w %", "RS 4w %", "Turn", "Graham", "GQ", "Flags"):
+               "RS 1w %", "RS 4w %", "Turn", "Graham", "GQ", "Flags", "News"):
         if _c in df.columns and _c not in cfg:
             cfg[_c] = st.column_config.TextColumn(_c)
 
@@ -3102,7 +3295,8 @@ with t4:
                 ex_live = {"Breakout": bo, "Crash": cs[0] if cs else None, "OI": exs.get("OI"),
                            "_dz": fl[2] if fl else None, "_imb": lv["imbalance_w"] if lv else None,
                            "_as": exs.get("_as"), "_crowd": exs.get("_crowd"), "_rs": exs.get("_rs"),
-                           "_ed": exs.get("_ed"), "_ext": ext_atr(cdf, lf, live), "_adx": adx(cdf), "_mos": exs.get("_mos"), "_gq": exs.get("_gq")}
+                           "_ed": exs.get("_ed"), "_ext": ext_atr(cdf, lf, live), "_adx": adx(cdf), "_mos": exs.get("_mos"), "_gq": exs.get("_gq"),
+                           "_news": exs.get("_news")}
                 cv, parts = conviction2(ex_live, long, "MATCH" if sym in now else "WATCH", regime, macro_h)
                 blocked = blocked_tps(lv, entry, tps, long)
                 _rxs = df.loc[df["Symbol"] == sym, "Risk x"] if "Risk x" in df.columns else []
@@ -3222,6 +3416,10 @@ with t4:
                         st.metric("Earnings", exs["Earnings"])
                     if exs.get("Analyst"):
                         st.metric("Analyst rating", exs["Analyst"])
+                    if exs.get("News"):
+                        st.metric("News sentiment", exs["News"])
+                        if exs.get("_newstop"):
+                            st.caption("📰 " + exs["_newstop"])
                     if exs.get("Graham") and exs["Graham"] not in ("n/a", "limit"):
                         st.metric("Graham fair value", fmt(exs["_gv"]) if exs.get("_gv") else exs["Graham"],
                                   exs["Graham"] if exs.get("_gv") else None, delta_color="off")
@@ -3442,6 +3640,6 @@ with t9:
                     "Link": st.column_config.LinkColumn("Link", display_text="Open"),
                     "Headline": st.column_config.TextColumn("Headline", width="large"),
                 })
-            st.caption(f"{len(ndf)} headlines · sources: Yahoo Finance search API"
+            st.caption(f"{len(ndf)} headlines · sources: Yahoo Finance + Google News RSS"
                        + (" + Finnhub" if (is_stocks and fh_key) else "")
                        + ". News is informational only - it is not part of the signal scoring.")

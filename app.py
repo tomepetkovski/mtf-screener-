@@ -33,6 +33,26 @@ except Exception:
 import mtf_readiness as mr
 st.set_page_config(page_title="MTF EMA Screener Pro", page_icon="📈", layout="wide")
 
+# [patch-v2] optional password gate: add APP_PASS = "..." to Streamlit secrets to enable it
+def _auth_gate():
+    import hmac
+    try:
+        pw = st.secrets["APP_PASS"]
+    except Exception:
+        return
+    if st.session_state.get("_auth") is True:
+        return
+    st.title("🔒 MTF EMA Screener Pro")
+    entered = st.text_input("Password", type="password")
+    if entered:
+        if hmac.compare_digest(str(entered), str(pw)):
+            st.session_state["_auth"] = True
+            st.rerun()
+        st.error("Wrong password")
+    st.stop()
+
+_auth_gate()
+
 # ── Style ───────────────────────────────────────────────────────
 st.markdown("""
 <style>
@@ -101,7 +121,9 @@ TF_MINUTES = {"15m": 15, "1h": 60, "4h": 240, "1d": 1440, "1w": 10080}
 MARKETS = {"Crypto (USDT spot)": "crypto", "US stocks (NASDAQ + NYSE)": "stocks"}
 STOCK_EXCH = ["NASDAQ", "NYSE"]
 STOCK_WORKERS = 12      # Yahoo rate-limits hard; raise carefully
-CRYPTO_WORKERS = 32
+CRYPTO_WORKERS = 16     # [patch-v2] fewer threads; per-host limiter below does the throttling
+STABLE = {"USDG", "USDE", "USD1", "PYUSD", "DAI", "USDD", "USDS", "EURT", "EURC", "USDP", "RLUSD",
+          "FRAX", "LUSD", "GUSD", "AEUR", "PAXG", "XAUT"}      # stablecoins / gold tokens: no trend to scan
 CLOSES_KEPT = 700       # enough warm-up for EMA200, keeps the cache small
 ENRICH_MAX = 150        # extra signals are computed for at most this many MATCH/WATCH rows
 ANALYST_MAX = 100       # Finnhub free tier = 60 calls/min; results are cached for 24h
@@ -114,11 +136,35 @@ DEFAULT_MACRO = "2026-10-28 18:00 FOMC decision\n2026-12-09 19:00 FOMC decision"
 JOURNAL_DB = os.environ.get("JOURNAL_DB", "signal_journal.db")
 
 # ── HTTP ────────────────────────────────────────────────────────
+class _Limiter:
+    """[patch-v2] Minimum gap between requests to one host family (thread-safe)."""
+    def __init__(self, per_sec):
+        self.gap, self.nxt, self.lock = 1.0 / per_sec, 0.0, threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            now = time.time()
+            t = max(self.nxt, now)
+            self.nxt = t + self.gap
+        if t > now:
+            time.sleep(t - now)
+
+# requests per second per host family: raise a number if scans get too slow, lower it if symbols are dropped
+_LIMITS = (("okx.com", _Limiter(15)), ("bybit.com", _Limiter(40)), ("bytick.com", _Limiter(40)),
+           ("binance.vision", _Limiter(30)), ("yahoo.com", _Limiter(25)))
+
+def _throttle(base):
+    for key, lim in _LIMITS:
+        if key in base:
+            lim.wait()
+            return
+
 def fetch(bases, path, params=None, retries=2, headers=None):
     hdr = headers or {"User-Agent": "Mozilla/5.0"}
     for _ in range(retries):
         for b in bases:
             try:
+                _throttle(b)
                 r = requests.get(b + path, params=params, timeout=15, headers=hdr)
                 if r.ok:
                     return r.json()
@@ -450,7 +496,7 @@ def run_scan(market, order, exchanges, rules, lf, ls, max_dist, live, top_n, min
         try:
             uni_fn, _ = PROVIDERS[name]
             pairs = [(s, v) for s, v in uni_fn()
-                     if s.endswith("USDT") and not s.endswith(bad) and v >= min_vol]
+                     if s.endswith("USDT") and not s.endswith(bad) and s[:-4] not in STABLE and v >= min_vol]
             pairs.sort(key=lambda x: x[1], reverse=True)
             syms = [s for s, _ in pairs[:top_n]]
             if not syms:
@@ -461,6 +507,15 @@ def run_scan(market, order, exchanges, rules, lf, ls, max_dist, live, top_n, min
                     lambda s: safe_scan_symbol(s, fn, rules, lf, ls, max_dist, live, fast), syms) if r]
         except Exception:
             continue
+        _have = {r["Symbol"] for r in rows}
+        _miss = [s for s in syms if s not in _have]
+        if _miss:                                    # [patch-v2] retry failed symbols once (rate limit / timeout)
+            time.sleep(1.5)
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                rows += [r for r in ex.map(
+                    lambda s: safe_scan_symbol(s, fn, rules, lf, ls, max_dist, live, fast), _miss) if r]
+        with _CACHE_LOCK:
+            _SHARED[("__scanstat__", name)] = (len(pairs), len(syms), len(rows))
         if len(rows) > len(best[1]):
             best = (name, rows)
         if len(rows) >= 0.5 * len(syms):
@@ -1680,6 +1735,14 @@ def _stat_row(g):
                       "Avg R (net)": round(g["net"].mean(), 3) if n else np.nan,
                       "Total R": round(g["net"].sum(), 2)})
 
+def _gstat(gb):
+    """[patch-v2] groupby -> stats table; works on old and new pandas."""
+    try:
+        return gb.apply(_stat_row, include_groups=False)
+    except TypeError:
+        return gb.apply(_stat_row)
+
+
 def render_journal():
     st.subheader("📒 Signal journal")
     st.caption("Every MATCH is logged once (not again while it is open or within the cooldown). Outcomes are checked "
@@ -1733,15 +1796,15 @@ def render_journal():
                    "use them to check the machinery works, not to change your weights.")
     if len(closed):
         st.markdown("**Grade vs. outcome** (does a higher grade really win more?)")
-        gt = closed.groupby("grade").apply(_stat_row).reindex(["A", "B", "C", "D"]).dropna(how="all")
+        gt = closed.groupby("grade").pipe(_gstat).reindex(["A", "B", "C", "D"]).dropna(how="all")
         st.dataframe(gt, width="content")
         cc1, cc2 = st.columns(2)
         with cc1:
             st.markdown("**By direction**")
-            st.dataframe(closed.groupby("direction").apply(_stat_row), width="content")
+            st.dataframe(closed.groupby("direction").pipe(_gstat), width="content")
         with cc2:
             st.markdown("**By market**")
-            st.dataframe(closed.groupby("market").apply(_stat_row), width="content")
+            st.dataframe(closed.groupby("market").pipe(_gstat), width="content")
 
         P = pd.DataFrame([_parts(s) for s in closed["parts"]], index=closed.index)
         comp = []
@@ -2331,9 +2394,9 @@ def render_backtest(pool_symbols, src, rules, lf, ls, long_bias):
     st.write(f"**{len(t)} trades, {t['symbol'].nunique()} symbols**")
     st.dataframe(pd.DataFrame([_stat_row(t)]), hide_index=True, width="content")
     st.markdown("**By extension from EMA50 (does chasing hurt?)**")
-    st.dataframe(t.groupby("ext_bin", observed=True).apply(_stat_row), width="content")
+    st.dataframe(t.groupby("ext_bin", observed=True).pipe(_gstat), width="content")
     st.markdown("**By year (is the edge stable?)**")
-    st.dataframe(t.groupby(t["date"].dt.year).apply(_stat_row), width="content")
+    st.dataframe(t.groupby(t["date"].dt.year).pipe(_gstat), width="content")
     st.line_chart(t.sort_values("date")["net"].cumsum().reset_index(drop=True))
     if ml is not None and "feat" in t.columns and t["feat"].notna().any():
         st.markdown("**🤖 AI pre-training**")
@@ -2396,7 +2459,7 @@ else:
     exch = []
 fast = st.sidebar.toggle("Fast mode (stop after 2 failed TFs)", True,
                          help="Much fewer API calls; MATCH/WATCH results are identical.")
-refresh = st.sidebar.slider("Auto-refresh (minutes, 0 = off)", 0, 30, 0)
+refresh = st.sidebar.slider("Auto-refresh (minutes, 0 = off)", 0, 30, 5)
 alerts = st.sidebar.toggle("Telegram alerts (needs secrets)", False)
 
 st.sidebar.subheader("Extra signals")
@@ -2745,7 +2808,16 @@ m2.metric("🟢 MATCH", len(match))
 m3.metric("👀 WATCH", len(watch))
 m4.metric("Source", provider.upper())
 m5.metric("Scan time", f"{time.time() - t0:.1f}s")
-st.caption(f"Updated {time.strftime('%H:%M:%S', time.gmtime())} (UTC)")
+try:
+    from zoneinfo import ZoneInfo
+    _upd = datetime.now(ZoneInfo("Europe/Skopje")).strftime("%H:%M:%S") + " (Skopje)"
+except Exception:
+    _upd = time.strftime("%H:%M:%S", time.gmtime()) + " (UTC)"
+st.caption(f"Updated {_upd}")
+_ss = _SHARED.get(("__scanstat__", provider))
+if _ss and not is_stocks:
+    st.caption(f"Universe {_ss[0]} (after volume / stablecoin filters) → requested {_ss[1]} → scanned {_ss[2]} "
+               f"({_ss[1] - _ss[2]} dropped: failed downloads or too little history)")
 if regime:
     icon = {"RISK-ON": "🟢", "CAUTION": "🟡", "RISK-OFF": "🔴"}[regime["state"]]
     rc = "n/a" if regime["crash"] is None else f"{regime['crash']}/100"
@@ -2772,13 +2844,21 @@ if hidden:
 if n_logged:
     st.caption(f"📒 {n_logged} new MATCH signal(s) logged to the journal.")
 
+def _confirmed_exits(prev, cur, key):
+    """[patch-v2] EXIT alert only when a symbol is missing from MATCH in 2 consecutive runs."""
+    miss = st.session_state.get(key + "_miss", {})
+    new = {s: miss.get(s, 0) + 1 for s in prev - cur}
+    st.session_state[key + "_miss"] = {s: n for s, n in new.items() if n < 2}
+    return [s for s, n in new.items() if n >= 2]
+
+
 now = set(match["Symbol"])
 pkey = f"prev_matches_{market}"          # separate state per market -> no false alerts on switch
 prev = st.session_state.get(pkey)
 if alerts and prev is not None:
-    for s in prev - now:
+    for s in _confirmed_exits(prev, now, pkey):
         telegram(f"EXIT: {s} - MTF EMA rules no longer matched")
-st.session_state[pkey] = now
+st.session_state[pkey] = now | set(st.session_state.get(pkey + "_miss", {}))
 
 pct_cols = {c: st.column_config.NumberColumn(c, format="%.2f%%") for c in df.columns if "%" in c}
 cfg = {"Price": st.column_config.NumberColumn("Price", format="%.6g"), **pct_cols}
@@ -3263,4 +3343,3 @@ with t8:
                 st.dataframe(sm["by_accum"], width="content")
                 st.caption("Survivorship bias: the universe is today's liquid symbols, so absolute numbers are optimistic. "
                            "Compare COILED with baseline, not with zero. Below ~30 trades per row it is noise.")
-

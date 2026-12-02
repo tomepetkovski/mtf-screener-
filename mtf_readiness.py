@@ -142,6 +142,7 @@ def scan_symbol(sym, closes_fn, rules, lf, ls, max_dist, live, fast):
     if mirror:
         sides["B"] = {"passed": 0, "fails": 0, "far": False, "w": 0.0, "flips": []}
     res, low_tf, low_closes = {}, None, None
+    young = []                                     # [patch-v2] higher timeframes with fewer bars than the slow EMA
     for tf, rule in sorted(active, key=lambda x: TF_MIN[x[0]], reverse=True):
         closes = closes_fn(sym, tf)
         if closes is None or len(closes) < 3:
@@ -149,6 +150,11 @@ def scan_symbol(sym, closes_fn, rules, lf, ls, max_dist, live, fast):
         s = snapshot(closes, lf, ls, idx_for(tf, live))
         if s is None:
             return None
+        if tf in HTF:                                  # [patch-v2]
+            if s["atrc"] < 0.001 * abs(s["p"]):        # <0.1% average bar move on 1D/1W: stablecoin / pegged asset
+                return None
+            if len(closes) < ls:
+                young.append(f"{tf} {len(closes)}b")
         need_f = rule[0] != "Any" or rule[2] != "Any"
         need_s = rule[1] != "Any" or rule[2] != "Any"
         if (need_f and not (np.isfinite(s["e50"]) and s["e50"] > 0)) or \
@@ -182,6 +188,7 @@ def scan_symbol(sym, closes_fn, rules, lf, ls, max_dist, live, fast):
         row[tf] = "✅" if ok else "❌"
         row[f"{tf} %50"] = round(d50, 2) if np.isfinite(d50) else np.nan
         row[f"{tf} %200"] = round(d200, 2) if np.isfinite(d200) else np.nan
+    row["Young"] = ", ".join(young)                # e.g. "1w 52b" = only 52 weekly bars exist: weak signal
     row["Passed"] = f"{A['passed']}/{total}"
     row["Status"] = "MATCH" if A["passed"] == total else ("WATCH" if total >= 2 and A["passed"] == total - 1 else "-")
     row["_score"] = A["passed"] / total

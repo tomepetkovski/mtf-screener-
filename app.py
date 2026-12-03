@@ -72,6 +72,32 @@ st.markdown("""
 .sl {background:rgba(239,68,68,.18); border-left:4px solid #ef4444;}
 .tp {background:rgba(34,197,94,.16); border-left:4px solid #22c55e;}
 .exp {background:rgba(245,158,11,.18); border-left:4px solid #f59e0b;}
+.block-container {padding-top: 1rem;}
+.hero {box-shadow: 0 6px 24px rgba(29,78,216,.25); position:relative; overflow:hidden;}
+.hero:after {content:""; position:absolute; right:-40px; top:-50px; width:170px; height:170px;
+    border-radius:50%; background:rgba(255,255,255,.08);}
+.hero h2 {letter-spacing:.2px;}
+[data-testid="stMetric"] {transition: transform .12s, border-color .12s;}
+[data-testid="stMetric"]:hover {transform: translateY(-1px); border-color: rgba(59,130,246,.55);}
+[data-testid="stMetricValue"] {font-variant-numeric: tabular-nums;}
+.stTabs [data-baseweb="tab-list"] {gap: 6px; flex-wrap: wrap;}
+.stTabs [data-baseweb="tab"] {border-radius: 10px 10px 0 0; padding: 8px 14px;}
+[data-testid="stDataFrame"] {border: 1px solid rgba(128,128,128,.25); border-radius: 10px; overflow: hidden;}
+[data-testid="stExpander"] {border-radius: 12px; border: 1px solid rgba(128,128,128,.25);}
+.stButton > button, .stDownloadButton > button {border-radius: 10px; font-weight: 600;}
+.lvl span {font-variant-numeric: tabular-nums; font-weight: 700;}
+.chips {display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:2px 0 12px;}
+.chip {padding:3px 11px; border-radius:999px; font-size:.82rem; font-weight:600;
+    border:1px solid rgba(128,128,128,.35); background:rgba(128,128,128,.10);}
+.chip.g {background:rgba(34,197,94,.16); border-color:rgba(34,197,94,.5);}
+.chip.r {background:rgba(239,68,68,.16); border-color:rgba(239,68,68,.5);}
+.chip.y {background:rgba(245,158,11,.18); border-color:rgba(245,158,11,.55);}
+.chips .upd {margin-left:auto; opacity:.6; font-size:.8rem;}
+@media (max-width: 768px) {
+  .block-container {padding-left:.7rem; padding-right:.7rem;}
+  .hero {padding:12px 14px;} .hero h2 {font-size:1.25rem;} .lvl {font-size:.85rem;}
+}
+
 </style>
 """, unsafe_allow_html=True)
 
@@ -382,10 +408,10 @@ def get_closes(store, name, sym, tf, ttl=90):
         return None
     with _CACHE_LOCK:
         if len(store) >= _CACHE_MAX:
-            for k in [k for k, v in store.items() if now - v[0] >= ttl]:
+            for k in [k for k, v in store.items() if now - v[0] >= ttl and not str(k[0]).startswith("__")]:
                 store.pop(k, None)
             if len(store) >= _CACHE_MAX:             # still full: drop the oldest quarter
-                for k in sorted(store, key=lambda k: store[k][0])[: _CACHE_MAX // 4]:
+                for k in sorted((k for k in store if not str(k[0]).startswith("__")), key=lambda k: store[k][0])[: _CACHE_MAX // 4]:
                     store.pop(k, None)
         store[key] = (now, arr)
     return arr.tolist()
@@ -1772,6 +1798,136 @@ def news_label(score, n):
     ic = "🟢" if score > 0.15 else "🔴" if score < -0.15 else "⚪"
     return f"{ic} {score:+.2f} ({n})"
 
+# ── [patch-v3] news sentiment v2 ─────────────────────────────────────────────
+# Fixes vs v1: apostrophes broke negators ("isn't"), negation leaked across clauses,
+# "record low/loss" scored positive, questions ("Will X crash?") scored like facts,
+# stale and duplicate headlines counted fully, one weak headline could saturate the score.
+_NEWS_W.update({
+    "ban": -2.0, "banned": -2.0, "bans": -2.0, "halt": -2.0, "halts": -2.0, "halted": -2.0,
+    "delisting": -3.0, "delisted": -3.0, "outage": -1.5, "stolen": -2.5, "theft": -2.5,
+    "scam": -2.5, "subpoena": -2.0, "dump": -1.5, "dumps": -1.5, "tank": -2.5, "tanks": -2.5,
+    "tanked": -2.5, "dive": -2.0, "dives": -2.0, "slumped": -1.5, "worst": -1.5,
+    "rebound": 1.5, "rebounds": 1.5, "recovery": 1.0, "recover": 1.0, "optimism": 1.2,
+    "optimistic": 1.2, "launch": 0.8, "launches": 0.8, "surpass": 1.5, "surpasses": 1.5,
+    "best": 1.0, "inflow": 1.0, "inflows": 1.0, "outflow": -1.0, "outflows": -1.0,
+    # listicle / adjective noise ("Top 5 stocks to buy", "fine-tuned"): damp these
+    "top": 0.0, "buy": 0.5, "sell": -0.8, "selling": -0.8, "fine": 0.0,
+})
+_NEWS_PHRASES.update({
+    ("record", "low"): -1.5, ("record", "lows"): -1.5, ("record", "loss"): -2.5,
+    ("record", "losses"): -2.5, ("record", "outflows"): -2.0, ("record", "high"): 2.0,
+    ("record", "highs"): 2.0, ("record", "profit"): 2.5, ("record", "profits"): 2.5,
+    ("record", "revenue"): 2.5, ("record", "inflows"): 2.0, ("rug", "pull"): -3.0,
+    ("shut", "down"): -1.0, ("shuts", "down"): -1.0, ("step", "down"): -0.5,
+    ("steps", "down"): -0.5, ("lower", "risk"): 0.8, ("lowers", "risk"): 0.8,
+})
+_CLAUSE_SPLIT = re.compile(r"[;:,|!?]|\s[-–—]\s|\.\s")
+
+
+def _headline_sent(text):
+    """(score -1..1, hit count). Weighted lexicon + phrases; negation only inside a clause;
+    apostrophes removed so "isn't" / "doesn't" count as negators; questions are halved."""
+    raw = text or ""
+    low = raw.lower().replace("'", "").replace("’", "")
+    score, hits = 0.0, 0
+    for clause in _CLAUSE_SPLIT.split(low):
+        words = re.findall(r"[a-z]+", clause)
+        n, i = len(words), 0
+        while i < n:
+            w = words[i]
+            span, s = 0, 0.0
+            if i + 2 < n and (w, words[i + 1], words[i + 2]) in _NEWS_TRIGRAMS:
+                span, s = 3, _NEWS_TRIGRAMS[(w, words[i + 1], words[i + 2])]
+            elif i + 1 < n and (w, words[i + 1]) in _NEWS_PHRASES:
+                span, s = 2, _NEWS_PHRASES[(w, words[i + 1])]
+            elif w in _NEWS_W:
+                span, s = 1, _NEWS_W[w]
+            if span:
+                if s != 0:
+                    if _negated(words, i):
+                        s = -s * 0.6
+                    score += s
+                    hits += 1
+                i += span
+            else:
+                i += 1
+    if not hits:
+        return 0.0, 0
+    letters = [c for c in raw if c.isalpha()]
+    k = 1.0
+    if letters and sum(c.isupper() for c in letters) / len(letters) > 0.6:
+        k = 1.3                                            # ALL-CAPS headline = louder
+    k *= 1.0 + 0.15 * min(raw.count("!"), 3)
+    if raw.rstrip().endswith("?"):
+        k *= 0.5                                           # "Will X crash?" is not news of a crash
+    return round(max(-1.0, min(1.0, (score / 3.0) * k)), 3), hits
+
+
+def symbol_news(sym, is_stocks, n=6):
+    """Yahoo first; Google News fallback with quoted tickers (bare 'LINK' / 'ON' / 'A' is far too noisy)."""
+    items = yahoo_news(_yf_news_sym(sym, is_stocks), n)
+    if items:
+        return items
+    if is_stocks:
+        gq = f'"{sym}" stock'
+    else:
+        base = re.sub(r"(USDT|USDC|USD)$", "", sym.upper())
+        gq = f'"{base}" crypto' if base else sym
+    return gnews_items(gq, n)
+
+
+def news_sentiment(sym, is_stocks, n=8):
+    """(score -1..1, n_fresh_unique_headlines, [top headlines]) or None.
+    Weights: 36h half-life by age (unknown age = 0.3), headlines > 10 days ignored, duplicates dropped.
+    Confidence ramps with the number of scored headlines (1 -> 0.6x ... 5+ -> 1.0x)."""
+    items = symbol_news(sym, is_stocks, n)
+    if not items:
+        return None
+    now, seen = time.time(), set()
+    tot = wsum = 0.0
+    used = scored = 0
+    tops = []
+    for it in sorted(items, key=lambda r: r.get("_ts") or 0, reverse=True):
+        title = it.get("Headline") or ""
+        key = re.sub(r"[^a-z0-9]", "", title.lower())[:60]
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        ts = it.get("_ts") or 0
+        age_h = (now - ts) / 3600 if ts else None
+        if age_h is not None and age_h > 240:
+            continue
+        used += 1
+        s, k = _headline_sent(title)
+        if not k:
+            continue
+        w = 0.3 if age_h is None else max(0.05, 0.5 ** (max(age_h, 0.0) / 36))
+        tot += s * w
+        wsum += w
+        scored += 1
+        if len(tops) < 2 and abs(s) >= 1 / 3:
+            tops.append(title[:90])
+    if not wsum:
+        return None
+    conf = min(1.0, 0.5 + 0.1 * scored)
+    return round(max(-1.0, min(1.0, conf * tot / wsum)), 3), used, tops
+
+
+def _sent_icon(headline):
+    s, k = _headline_sent(headline)
+    return "⚪" if not k else f"{'🟢' if s > 0.15 else '🔴' if s < -0.15 else '⚪'} {s:+.2f}"
+
+
+_news_feed_v1 = news_feed
+
+
+def news_feed(*a, **kw):
+    d = _news_feed_v1(*a, **kw)
+    if isinstance(d, pd.DataFrame) and not d.empty and "Sent" not in d.columns:
+        d.insert(min(3, len(d.columns)), "Sent", [_sent_icon(h) for h in d["Headline"]])
+    return d
+
+
 # ── NEW: Signal journal (SQLite) — log MATCH signals, resolve outcomes, grade-vs-win-rate ──
 _JCOLS = ["ts", "market", "src", "symbol", "tf", "direction", "bar_t", "entry", "sl", "tp1", "tp2", "tp3",
           "rr", "timeout", "conviction", "grade", "status", "parts", "extras", "feat"]
@@ -2859,6 +3015,7 @@ except Exception:
     pass
 
 if st.button("🔄 Scan now"):
+    enrich_rows.clear()
     run_scan.clear()
 
 if is_stocks and not exch:
@@ -3076,7 +3233,24 @@ try:
     _upd = datetime.now(ZoneInfo("Europe/Skopje")).strftime("%H:%M:%S") + " (Skopje)"
 except Exception:
     _upd = time.strftime("%H:%M:%S", time.gmtime()) + " (UTC)"
-st.caption(f"Updated {_upd}")
+def _chip(txt, kind=""):
+    return f'<span class="chip {kind}">{txt}</span>'
+
+_chips = [_chip("🟢 Long bias" if long_bias else "🔴 Short bias", "g" if long_bias else "r")]
+if regime:
+    _chips.append(_chip(f"{regime['sym']} {regime['state']}",
+                        {"RISK-ON": "g", "CAUTION": "y", "RISK-OFF": "r"}[regime["state"]]))
+if macro_next:
+    _chips.append(_chip(f"📅 {macro_next[1]} · {macro_next[0]:.0f}h", "y"))
+_chips.append(_chip("⏱ live bars" if live else "⏱ closed bars"))
+if AI_ON:
+    try:
+        _gate = bool(ai_model and ml._active(ai_model))
+    except Exception:
+        _gate = False
+    _chips.append(_chip("🤖 AI gate open" if _gate else "🤖 AI still learning", "g" if _gate else "y"))
+st.markdown('<div class="chips">' + "".join(_chips) + f'<span class="upd">Updated {_upd}</span></div>',
+            unsafe_allow_html=True)
 _ss = _SHARED.get(("__scanstat__", provider))
 if _ss and not is_stocks:
     st.caption(f"Universe {_ss[0]} (after volume / stablecoin filters) → requested {_ss[1]} → scanned {_ss[2]} "
@@ -3634,7 +3808,7 @@ with t9:
             st.info("No headlines returned (rate limit or offline). Try again in a few minutes.")
         else:
             st.dataframe(
-                ndf[["Symbol", "Age", "Headline", "Source", "Link"]],
+                ndf[[c for c in ("Symbol", "Age", "Sent", "Headline", "Source", "Link") if c in ndf.columns]],
                 hide_index=True, width="stretch",
                 column_config={
                     "Link": st.column_config.LinkColumn("Link", display_text="Open"),

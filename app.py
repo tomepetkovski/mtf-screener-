@@ -419,7 +419,32 @@ def get_closes(store, name, sym, tf, ttl=90):
         store[key] = (now, arr)
     return arr.tolist()
 
+@st.cache_resource
+def _candle_store():
+    return {}
+
+_CANDLES = _candle_store()
+_CANDLE_LOCK = threading.Lock()
+_CANDLE_MAX = 500
+
 def get_candles(name, sym, tf):
+    """Candles with a short TTL cache (45s crypto, 300s stocks); returns a copy so callers can't corrupt it."""
+    ttl, now, key = (300 if name == "yahoo" else 45), time.time(), (name, sym, tf)
+    with _CANDLE_LOCK:
+        hit = _CANDLES.get(key)
+    if hit and now - hit[0] < ttl:
+        return hit[1].copy()
+    df = _get_candles_raw(name, sym, tf)
+    if df is None:
+        return None
+    with _CANDLE_LOCK:
+        if len(_CANDLES) >= _CANDLE_MAX:
+            for k in sorted(_CANDLES, key=lambda k: _CANDLES[k][0])[: _CANDLE_MAX // 2]:
+                _CANDLES.pop(k, None)
+        _CANDLES[key] = (now, df)
+    return df.copy()
+
+def _get_candles_raw(name, sym, tf):
     try:
         raw = PROVIDERS[name][1](sym, tf)
         if not raw:
@@ -1016,10 +1041,15 @@ def _clip(x, lo=-1.0, hi=1.0):
 def _funding_raw(sym):
     """{'rate','hist','basis%'} from the USDT perpetual: Bybit first, Binance futures as fallback."""
     rate = hist = basis = None
+    iv = 8.0
     d = fetch(BY, "/v5/market/tickers", {"category": "linear", "symbol": sym}, retries=1)
     try:
         it = d["result"]["list"][0]
         rate = float(it["fundingRate"])
+        try:
+            iv = float(it.get("fundingIntervalHour") or 8.0)
+        except Exception:
+            iv = 8.0
         idx, last = float(it.get("indexPrice") or 0), float(it.get("lastPrice") or 0)
         if idx > 0 and last > 0:
             basis = (last / idx - 1) * 100
@@ -1045,7 +1075,7 @@ def _funding_raw(sym):
                 hist = [float(x["fundingRate"]) for x in h]
             except Exception:
                 hist = None
-    return None if rate is None else {"rate": rate, "hist": hist, "basis": basis}
+    return None if rate is None else {"rate": rate, "hist": hist, "basis": basis, "iv": iv}
 
 def _ls_raw(sym, tf):
     """(current long share 0..1, history of long shares oldest->newest) or None."""
@@ -1077,12 +1107,12 @@ def positioning(sym, tf):
     if fr:
         r = fr["rate"] * 100                                   # % per funding interval
         pr = _pct_rank(fr["hist"], fr["rate"])
-        s = _clip(r / 0.05)                                    # 0.05% per 8h is already very hot
+        s = _clip(r * 8.0 / (fr.get("iv") or 8.0) / 0.05)                                    # 0.05% per 8h is already very hot
         if pr is not None:
             s = 0.5 * s + 0.5 * (2 * pr - 1)
         scores.append(s)
         icon = "🔥" if s >= 0.5 else "🧊" if s <= -0.5 else "➖"
-        txt = f"{icon} {r:+.4f}%"
+        txt = f"{icon} {r:+.4f}%" + ("" if (fr.get("iv") or 8.0) == 8.0 else f"/{fr['iv']:g}h")
         if pr is not None:
             txt += f" (p{pr * 100:.0f})"
         if fr.get("basis") is not None:
@@ -2187,7 +2217,9 @@ def render_journal():
                 "(auto-refresh helps). Outcomes need time: expect to wait for 100+ closed signals before trusting any table below.")
         return
     jdf = jdf.copy()
-    jdf = jdf[~jdf["extras"].astype(str).str.contains('"taken"')]
+    _tk = jdf["extras"].astype(str).str.contains('"taken"')
+    taken = jdf[_tk].copy()
+    jdf = jdf[~_tk]
     _sf = st.radio("Signals", ["All", "MATCH only", "WATCH only"], horizontal=True, key="jstat")
     if _sf != "All" and "status" in jdf.columns:
         jdf = jdf[jdf["status"] == _sf.split()[0]]
@@ -2249,6 +2281,17 @@ def render_journal():
             st.markdown("**Suggested weights**")
             st.dataframe(fw, hide_index=True)
 
+    if len(taken):
+        taken["risk"] = (taken["entry"] - taken["sl"]).abs()
+        taken["net"] = taken["r_result"] - cost_bps / 1e4 * taken["entry"] / taken["risk"].replace(0, np.nan)
+        _tc = taken[taken["outcome"] != "OPEN"].dropna(subset=["net"])
+        with st.expander(f"📌 Trades I logged from the planner ({len(taken)}, {len(taken) - len(_tc)} open)"):
+            if len(_tc):
+                st.dataframe(pd.DataFrame([_stat_row(_tc)]), hide_index=True, width="content")
+                st.caption("Compare with the automatic stats above: a gap shows whether your picks beat the scanner.")
+            _cols = [c for c in ("symbol", "tf", "direction", "grade", "entry", "sl", "outcome", "r_result", "bars")
+                     if c in taken.columns]
+            st.dataframe(taken[_cols], hide_index=True, width="content")
     show = jdf.drop(columns=["parts", "extras", "risk", "feat"], errors="ignore").copy()
     show["ts"] = pd.to_datetime(show["ts"], unit="s")
     show["closed_ts"] = pd.to_datetime(show["closed_ts"], unit="s")
@@ -3219,10 +3262,12 @@ if j_on:
     if time.time() - _last > 300:
         with _CACHE_LOCK:
             _SHARED[("__jr_last__",)] = (time.time(), True)
-        try:
-            journal_resolve()
-        except Exception:
-            pass
+        def _bg_resolve():
+            try:
+                journal_resolve()
+            except Exception:
+                pass
+        threading.Thread(target=_bg_resolve, daemon=True).start()     # results show on the next rerun
 
 if AI_ON and ai_every:                                    # automatic retraining on newly closed MATCH signals
     with _CACHE_LOCK:

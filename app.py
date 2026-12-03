@@ -34,6 +34,7 @@ except Exception:
 
 # ── [readiness-patch] ─────────────────────────────────────────
 import mtf_readiness as mr
+import screener_plus as sp          # [plus-patch]
 st.set_page_config(page_title="MTF EMA Screener Pro", page_icon="📈", layout="wide")
 
 # [patch-v2] optional password gate: add APP_PASS = "..." to Streamlit secrets to enable it
@@ -100,6 +101,8 @@ st.markdown("""
 
 </style>
 """, unsafe_allow_html=True)
+
+sp.inject_css(st)                   # [plus-patch] design layer
 
 TFS = ["15m", "1h", "4h", "1d", "1w"]
 PRICE_OPTS = ["Any", "Above", "Below"]
@@ -1973,7 +1976,7 @@ def journal_plan(cdf, long, live, atr_mult, rr):
             "bar_t": int(pd.Timestamp(d["t"].iloc[-1]).timestamp() * 1000)}
 
 def extras_json(ex, regime):
-    keys = ("Breakout", "Crash", "Flow", "OI", "Book", "Funding", "L/S", "Crowding", "Earnings", "Analyst", "Turn", "Graham", "GQ", "News")
+    keys = ("Breakout", "Crash", "Flow", "OI", "Book", "Funding", "L/S", "Crowding", "Earnings", "Analyst", "Turn", "Graham", "GQ", "News", "Outlook")
     d = {k: ex.get(k) for k in keys if ex.get(k) is not None}
     for k in ("RS 1w %", "RS 4w %"):
         if ex.get(k) is not None:
@@ -2454,6 +2457,12 @@ DRIVER_HELP.update({
     "Value": "Graham fair value: cheap vs V helps longs, expensive helps shorts (weak weight)",
     "Quality": "Growth & quality score: growth, margins, ROE, debt, PEG, price strength",
 })
+
+# [plus-patch] outlook component, sentiment v3
+conviction2 = sp.wrap_conviction(conviction2)
+DRIVER_HELP["Outlook"] = "Analog forecast from this symbol's own history, scaled by its proven skill"
+sp.extend_lexicon(_NEWS_W, _NEWS_PHRASES)
+news_sentiment = sp.make_news_sentiment(symbol_news, _headline_sent)
 
 
 # ── 2. Structure stop, clamped by ATR (swing stops on 1D/1W can be absurdly wide) ──
@@ -3074,12 +3083,18 @@ if extras_on:
                                     graham_on and is_stocks, float(g_cap), g_strict, float(aaa_y), q_on and is_stocks)
             except Exception as e:
                 st.warning(f"Extra signals failed: {e}")
+        if extra:                    # [plus-patch]
+            try:
+                sp.attach_outlook(extra, get_candles, data_src, sig_tf, long_bias, live)
+                sp.attach_sentiment(extra, is_stocks, symbol_news, _headline_sent)
+            except Exception as e:
+                st.caption(f"Outlook / sentiment skipped: {e}")
     try:
         regime = market_regime(market, data_src)
     except Exception:
         regime = None
     for col in ("Breakout", "Crash", "Flow", "OI", "Book", "Funding", "L/S", "Crowding",
-                "RS 1w %", "RS 4w %", "Earnings", "Analyst", "Turn", "Graham", "Graham V", "MoS %", "GQ", "GQ score", "Rev g %", "Flags", "News"):
+                "RS 1w %", "RS 4w %", "Earnings", "Analyst", "Turn", "Graham", "Graham V", "MoS %", "GQ", "GQ score", "Rev g %", "Flags", "News", "Outlook", "Buzz"):
         if any(col in v for v in extra.values()):
             df[col] = df["Symbol"].map(lambda s, c=col: extra.get(s, {}).get(c))
     for col in ("Crash", "RS 1w %", "RS 4w %", "Graham V", "MoS %", "GQ score", "Rev g %"):
@@ -3251,6 +3266,18 @@ if AI_ON:
     _chips.append(_chip("🤖 AI gate open" if _gate else "🤖 AI still learning", "g" if _gate else "y"))
 st.markdown('<div class="chips">' + "".join(_chips) + f'<span class="upd">Updated {_upd}</span></div>',
             unsafe_allow_html=True)
+# [plus-patch] ticker + floating news dock + mood gauge
+try:
+    _np_on = st.sidebar.toggle('Floating news dock + ticker', True)
+    _np_side = st.sidebar.selectbox('News dock side', ['right', 'left'], key='np_side')
+    if _np_on:
+        _np_pool = list(dict.fromkeys(list(match['Symbol']) + list(watch['Symbol'])))[:8]
+        _np_df = news_feed(_np_pool, market, fh_key, True)
+        sp.render_ticker(st, _np_df, _headline_sent)
+        sp.mood_card(st, sp.mood_from_feed(_np_df, _headline_sent))
+        sp.render_news_dock(st, _np_df, _headline_sent, side=_np_side)
+except Exception as _e:
+    st.caption(f'News dock skipped: {_e}')
 _ss = _SHARED.get(("__scanstat__", provider))
 if _ss and not is_stocks:
     st.caption(f"Universe {_ss[0]} (after volume / stablecoin filters) → requested {_ss[1]} → scanned {_ss[2]} "
@@ -3309,7 +3336,7 @@ if "AI P(win)" in df.columns:
     cfg["AI P(win)"] = st.column_config.ProgressColumn("AI P(win)", min_value=0, max_value=100, format="%.0f%%")
     cfg["AI EV (R)"] = st.column_config.NumberColumn("AI EV (R)", format="%+.2f")
 for _c in ("Breakout", "Flow", "OI", "Book", "Funding", "L/S", "Crowding", "Earnings", "Analyst",
-               "RS 1w %", "RS 4w %", "Turn", "Graham", "GQ", "Flags", "News"):
+               "RS 1w %", "RS 4w %", "Turn", "Graham", "GQ", "Flags", "News", "Outlook"):
         if _c in df.columns and _c not in cfg:
             cfg[_c] = st.column_config.TextColumn(_c)
 
@@ -3465,12 +3492,16 @@ with t4:
                 exs = extra.get(sym, {})
                 fl = volume_flow(cdf, live)
                 bo = breakout_signal(cdf, n_break, vol_mult, live)
+                try:                 # [plus-patch] outlook on the planner timeframe
+                    _ol = sp.outlook(cdf, long, sp._TF_H.get(ctf, 10), live)
+                except Exception:
+                    _ol = None
                 cs = crash_score(cdf, live)
                 ex_live = {"Breakout": bo, "Crash": cs[0] if cs else None, "OI": exs.get("OI"),
                            "_dz": fl[2] if fl else None, "_imb": lv["imbalance_w"] if lv else None,
                            "_as": exs.get("_as"), "_crowd": exs.get("_crowd"), "_rs": exs.get("_rs"),
                            "_ed": exs.get("_ed"), "_ext": ext_atr(cdf, lf, live), "_adx": adx(cdf), "_mos": exs.get("_mos"), "_gq": exs.get("_gq"),
-                           "_news": exs.get("_news")}
+                           "_news": exs.get("_news"), "_out": (_ol or {}).get("out")}
                 cv, parts = conviction2(ex_live, long, "MATCH" if sym in now else "WATCH", regime, macro_h)
                 blocked = blocked_tps(lv, entry, tps, long)
                 _rxs = df.loc[df["Symbol"] == sym, "Risk x"] if "Risk x" in df.columns else []
@@ -3590,6 +3621,7 @@ with t4:
                         st.metric("Earnings", exs["Earnings"])
                     if exs.get("Analyst"):
                         st.metric("Analyst rating", exs["Analyst"])
+                    sp.outlook_panel(st, _ol, long)   # [plus-patch]
                     if exs.get("News"):
                         st.metric("News sentiment", exs["News"])
                         if exs.get("_newstop"):
@@ -3816,4 +3848,4 @@ with t9:
                 })
             st.caption(f"{len(ndf)} headlines · sources: Yahoo Finance + Google News RSS"
                        + (" + Finnhub" if (is_stocks and fh_key) else "")
-                       + ". News is informational only - it is not part of the signal scoring.")
+                       + ". Headline sentiment feeds the conviction score with a small weight; the feed itself is informational.")

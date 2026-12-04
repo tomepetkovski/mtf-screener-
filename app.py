@@ -403,7 +403,7 @@ def get_closes(store, name, sym, tf, ttl=90):
     if hit and now - hit[0] < ttl:
         return hit[1].tolist()
     try:
-        raw = PROVIDERS[name][1](sym, tf)
+        raw = (stocks_ohlc_scan if name == "yahoo" else PROVIDERS[name][1])(sym, tf)
         if not raw:
             return None
         arr = np.asarray([float(c[4]) for c in raw][-CLOSES_KEPT:], dtype="float64")
@@ -823,8 +823,7 @@ def analyst_rating(sym, key):
     if hit and time.time() - hit[0] < 86400:
         return hit[1]
     with _FH_LOCK:
-        time.sleep(1.05)
-        d = fetch(FH, "/api/v1/stock/recommendation", {"symbol": sym.replace("-", "."), "token": key})
+        d = _fh_call("/api/v1/stock/recommendation", {"symbol": sym.replace("-", "."), "token": key})
     if not isinstance(d, list):
         return "n/a", None                                   # error / rate limit: do not cache
     res = _analyst_trend(d) if d else ("n/a", None)
@@ -854,6 +853,8 @@ def aaa_yield():
             return y
     except Exception:
         pass
+    with _CACHE_LOCK:
+        _SHARED[k] = (time.time() - 43200 + 600, None)      # remember the failure for 10 min
     return None
 
 def graham_inputs(sym, key):
@@ -865,8 +866,7 @@ def graham_inputs(sym, key):
     if hit and time.time() - hit[0] < 86400:
         return hit[1]
     with _FH_LOCK:
-        time.sleep(1.05)
-        d = fetch(FH, "/api/v1/stock/metric", {"symbol": sym.replace("-", "."), "metric": "all", "token": key})
+        d = _fh_call("/api/v1/stock/metric", {"symbol": sym.replace("-", "."), "metric": "all", "token": key})
     m = d.get("metric") if isinstance(d, dict) else None
     if m is None:
         return None                                          # error / rate limit: do not cache
@@ -2487,6 +2487,8 @@ def conviction2(ex, long, status, regime, macro_h=None):
         p["Value"] = 5 * max(-1.0, min(1.0, sg * ex["_mos"] / 40))
     if ok(ex.get("_gq")):                         # growth & quality: good businesses help longs, weak ones help shorts
         p["Quality"] = sg * 8 * max(-1.0, min(1.0, (ex["_gq"] - 50) / 30))
+    if ok(ex.get("_fc")):                         # skill-weighted price forecast (0 without proven edge)
+        p["Forecast"] = sg * 6 * max(-1.0, min(1.0, ex["_fc"]))
     score = int(round(max(0, min(100, 50 + sum(p.values())))))
     core = ("Flow", "Crash", "Regime", "RelStr", "Extend", "Trend")
     cov = sum(k in p for k in core) / len(core)
@@ -2888,6 +2890,116 @@ def telegram_plan(sym, cv, plan, direction):
              + " · ".join(f"TP{i+1} {fmt(t)}" for i, t in enumerate(plan["tps"])))
 
 # ── Sidebar ─────────────────────────────────────────────────────
+# ── [patch-v2] forecast · stock-scan speed · design ──────────────────────────
+try:
+    import forecast_pro as fcp
+except Exception:
+    fcp = None
+import html as _html
+
+# Smaller Yahoo payloads for the SCAN only (EMA200 needs ~200 bars). Used when EMA slow <= 200;
+# charts, backtest and journal still use the long ranges.
+YH_SCAN = {"15m": ("15m", "1mo"), "1h": ("60m", "6mo"), "4h": ("60m", "6mo"),
+           "1d": ("1d", "3y"), "1w": ("1wk", "6y")}
+SCAN_NEED = [200]
+
+def stocks_ohlc_scan(sym, tf):
+    if SCAN_NEED[0] > 200 or tf not in YH_SCAN:
+        return stocks_ohlc(sym, tf)
+    interval, rng = YH_SCAN[tf]
+    rows, off = _yahoo_chart(sym, interval, rng)
+    if not rows:
+        return None
+    if tf == "4h":
+        rows = _resample_4h(rows, off)
+    return [[r[0] * 1000, r[1], r[2], r[3], r[4], r[5]] for r in rows]
+
+_FH_STATE = {"fails": 0, "until": 0.0}
+
+def _fh_call(path, params):
+    """Finnhub call (caller holds _FH_LOCK): ~1 call/s. After 4 failures in a row (bad key, rate limit, outage)
+    Finnhub is paused for 10 min instead of burning ~2.5 s per symbol on every refresh."""
+    if time.time() < _FH_STATE["until"]:
+        return None
+    time.sleep(1.05)
+    d = fetch(FH, path, params, retries=1)
+    if d is None or (isinstance(d, dict) and d.get("error")):
+        _FH_STATE["fails"] += 1
+        if _FH_STATE["fails"] >= 4:
+            _FH_STATE.update(fails=0, until=time.time() + 600)
+        return None
+    _FH_STATE["fails"] = 0
+    return d
+
+@st.cache_data(ttl=600, show_spinner=False)
+def forecast_rows(market, src, syms, H, live):
+    """{symbol: forecast dict} from cached daily closes (no extra downloads for most rows)."""
+    store = _store()
+
+    def one(s):
+        try:
+            cl = get_closes(store, src, s, "1d")
+            return s, fcp.forecast(cl if live else (cl or [])[:-1], H)
+        except Exception:
+            return s, None
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return {s: f for s, f in ex.map(one, syms) if f}
+
+def _fc_panel(sym, long):
+    if not fc_on or fcp is None:
+        return
+    try:
+        cl = get_closes(_store(), data_src, sym, "1d")
+        f = fcp.forecast(cl if live else (cl or [])[:-1], int(fc_h))
+    except Exception:
+        f = None
+    if not f:
+        st.caption("📈 Forecast: not enough daily history.")
+        return
+    st.metric(f"📈 Expected price ({f['horizon']}d)", fmt(f["exp_price"]), f"{f['exp_ret']:+.2f}%",
+              delta_color="off",
+              help="Ridge model on momentum + distance from EMA50, shrunk by its own out-of-sample skill. "
+                   "No proven skill = random walk (expected price ~ today's price).")
+    st.caption(f"80% range {fmt(f['lo'])} – {fmt(f['hi'])} · median {fmt(f['median'])} · P(up) {f['p_up'] * 100:.0f}%")
+    cov = "n/a" if f["cov"] != f["cov"] else f"{f['cov'] * 100:.0f}%"
+    st.caption(f"Accuracy (walk-forward, {f['n_oos']} tests): direction {f['dir_acc'] * 100:.0f}% "
+               f"(always-majority {f['base_acc'] * 100:.0f}%) · IC {f['ic']:+.2f} · range coverage {cov} (target 80%) · "
+               f"error vs random walk {f['skill'] * 100:+.1f}% → {f['verdict']}")
+
+DRIVER_HELP["Forecast"] = "Price forecast P(up), weighted by its measured out-of-sample skill (0 when no edge)"
+
+st.markdown("""<style>
+.pk-row{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:10px;margin:6px 0 14px}
+.pk{border:1px solid rgba(128,128,128,.28);border-left:4px solid #64748b;border-radius:12px;padding:9px 12px;background:rgba(128,128,128,.07)}
+.pk.gA{border-left-color:#22c55e}.pk.gB{border-left-color:#3b82f6}.pk.gC{border-left-color:#f59e0b}.pk.gD{border-left-color:#ef4444}
+.pk-h{display:flex;justify-content:space-between;align-items:center}
+.pk-h b{font-size:1.05rem}.pk-g{font-size:.75rem;font-weight:700;opacity:.85}
+.pk-p{font-variant-numeric:tabular-nums;font-weight:700;font-size:1.05rem;margin:2px 0}
+.pk-r{font-size:.8rem;opacity:.85}.pk .up{color:#22c55e}.pk .dn{color:#ef4444}
+</style>""", unsafe_allow_html=True)
+
+def _pick_cards(frame, n=6):
+    if frame is None or frame.empty:
+        return
+    f = frame.sort_values("Conviction", ascending=False, na_position="last") if "Conviction" in frame.columns else frame
+    cards = []
+    for r in f.head(n).to_dict("records"):
+        cv = r.get("Conviction")
+        has = cv is not None and pd.notna(cv)
+        gl = f"g{grade(int(cv))}" if has else ""
+        tag = f"{grade(int(cv))} · {int(cv)}" if has else ""
+        line = ""
+        ep = r.get("Exp %")
+        if ep is not None and pd.notna(ep):
+            pu = r.get("P(up) %")
+            line = (f'Exp <b class="{"up" if ep >= 0 else "dn"}">{ep:+.1f}%</b> → {fmt(float(r["Exp price"]))}'
+                    + (f' · P(up) {pu:.0f}%' if pu is not None and pd.notna(pu) else ""))
+        cards.append(f'<div class="pk {gl}"><div class="pk-h"><b>{_html.escape(str(r["Symbol"]))}</b>'
+                     f'<span class="pk-g">{_html.escape(str(r.get("Status", "")))} {tag}</span></div>'
+                     f'<div class="pk-p">{fmt(float(r["Price"]))}</div><div class="pk-r">{line}</div></div>')
+    st.markdown("#### 🏆 Top setups")
+    st.markdown('<div class="pk-row">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+
 # ── [readiness-patch] overrides: later definitions replace the earlier ones ──
 scan_symbol = mr.scan_symbol
 
@@ -2997,6 +3109,15 @@ except Exception:
     j_rr = (1.0, 2.0, 3.0)
     st.sidebar.warning("Journal TPs must be three positive numbers: using 1,2,3")
 
+st.sidebar.subheader("📈 Forecast & speed")
+fc_on = st.sidebar.toggle("Price forecast (expected price + measured accuracy)", True,
+                          help="Walk-forward tested on each symbol's own daily history. If it has no proven edge it says so.")
+fc_h = st.sidebar.slider("Forecast horizon (days)", 3, 30, 10)
+if is_stocks:
+    _fund_n = st.sidebar.slider("Analyst / fundamentals for top N rows", 20, 150, 60, 10,
+                                help="Finnhub free tier = 60 calls/min, so each extra row costs ~1-2 s on the FIRST scan "
+                                     "(cached 24h afterwards). Lower = faster first scan.")
+    ANALYST_MAX = GRAHAM_MAX = int(_fund_n)
 st.sidebar.subheader("🤖 AI model")
 if ml is None:
     st.sidebar.warning("ml_engine.py missing or failed to import: AI features are off.")
@@ -3081,6 +3202,7 @@ if all(all(x == "Any" for x in r) for _, r in rules):
     st.warning("All rules are set to 'Any' - pick at least one condition.")
     st.stop()
 
+SCAN_NEED[0] = max(int(lf), int(ls))
 t0 = time.time()
 spin = (f"Scanning up to {top_n} stocks... the first full scan can take several minutes "
         "(later scans reuse the cache)") if is_stocks else f"Scanning up to {top_n} coins..."
@@ -3115,6 +3237,7 @@ long_bias = rules_direction(rules)
 
 # ── Extra signals (MATCH/WATCH rows only) + filters ─────────────
 extra, as_map, regime, hidden, conv_map, n_logged = {}, {}, None, 0, {}, 0
+fc_map = {}
 ai_pred = {}
 if extras_on:
     pool_syms = (list(match["Symbol"]) + list(watch["Symbol"]))[:ENRICH_MAX]
@@ -3132,6 +3255,21 @@ if extras_on:
                 sp.attach_sentiment(extra, is_stocks, symbol_news, _headline_sent)
             except Exception as e:
                 st.caption(f"Outlook / sentiment skipped: {e}")
+    if fc_on and fcp is not None and extra:
+        try:
+            fc_map = forecast_rows(market, data_src, tuple(extra.keys()), int(fc_h), bool(live))
+        except Exception as e:
+            fc_map = {}
+            st.caption(f"Forecast skipped: {e}")
+        for s_, f_ in fc_map.items():
+            extra[s_]["_fc"] = (2 * f_["p_up"] - 1) * f_["w"]
+        if fc_map:
+            _g = lambda k: df["Symbol"].map(lambda s, k=k: (fc_map.get(s) or {}).get(k))
+            df["Exp price"] = pd.to_numeric(_g("exp_price"), errors="coerce")
+            df["Exp %"] = pd.to_numeric(_g("exp_ret"), errors="coerce").round(2)
+            df["P(up) %"] = pd.to_numeric(_g("p_up"), errors="coerce").mul(100).round(0)
+            df["Fcst IC"] = pd.to_numeric(_g("ic"), errors="coerce").round(2)
+            df["Fcst edge"] = _g("verdict")
     try:
         regime = market_regime(market, data_src)
     except Exception:
@@ -3288,6 +3426,19 @@ m2.metric("🟢 MATCH", len(match))
 m3.metric("👀 WATCH", len(watch))
 m4.metric("Source", provider.upper())
 m5.metric("Scan time", f"{time.time() - t0:.1f}s")
+if fc_map:
+    try:
+        _v = list(fc_map.values())
+        _a1, _a2, _a3, _a4 = st.columns(4)
+        _a1.metric("Forecast: median IC", f"{np.nanmedian([x['ic'] for x in _v]):+.2f}",
+                   help="Rank correlation of predicted vs realised move, out of sample. 0.05+ is already useful in markets.")
+        _a2.metric("Direction hit rate", f"{np.nanmean([x['dir_acc'] for x in _v]) * 100:.0f}%",
+                   f"always-majority {np.nanmean([x['base_acc'] for x in _v]) * 100:.0f}%", delta_color="off")
+        _a3.metric("80% range coverage", f"{np.nanmean([x['cov'] for x in _v]) * 100:.0f}%", "target 80%", delta_color="off")
+        _a4.metric("Error vs random walk", f"{np.nanmedian([x['skill'] for x in _v]) * 100:+.1f}%",
+                   help="Positive = forecast beats 'price stays where it is' on mean absolute error.")
+    except Exception:
+        pass
 try:
     from zoneinfo import ZoneInfo
     _upd = datetime.now(ZoneInfo("Europe/Skopje")).strftime("%H:%M:%S") + " (Skopje)"
@@ -3311,6 +3462,10 @@ if AI_ON:
     _chips.append(_chip("🤖 AI gate open" if _gate else "🤖 AI still learning", "g" if _gate else "y"))
 st.markdown('<div class="chips">' + "".join(_chips) + f'<span class="upd">Updated {_upd}</span></div>',
             unsafe_allow_html=True)
+try:
+    _pick_cards(match)
+except Exception:
+    pass
 # [plus-patch] ticker + floating news dock + mood gauge
 try:
     _np_on = st.sidebar.toggle('Floating news dock + ticker', True)
@@ -3371,6 +3526,14 @@ st.session_state[pkey] = now | set(st.session_state.get(pkey + "_miss", {}))
 
 pct_cols = {c: st.column_config.NumberColumn(c, format="%.2f%%") for c in df.columns if "%" in c}
 cfg = {"Price": st.column_config.NumberColumn("Price", format="%.6g"), **pct_cols}
+if "Exp price" in df.columns:
+    cfg["Exp price"] = st.column_config.NumberColumn("Exp price", format="%.6g")
+if "P(up) %" in df.columns:
+    cfg["P(up) %"] = st.column_config.ProgressColumn("P(up)", min_value=0, max_value=100, format="%.0f%%")
+try:
+    cfg["Symbol"] = st.column_config.TextColumn("Symbol", pinned=True)
+except TypeError:
+    pass
 if "Crash" in df.columns:
         cfg["Crash"] = st.column_config.ProgressColumn("Crash risk", min_value=0, max_value=100, format="%d")
 if "Conviction" in df.columns:
@@ -3456,6 +3619,9 @@ for key, tab, data in (("match", t1, match), ("watch", t2, watch), ("all", t3, d
         if data.empty:
             st.info("Nothing here right now.")
         else:
+            _front = [c for c in ("Symbol", "Price", "Status", "Conviction", "Exp %", "P(up) %", "AI P(win)", "Decision")
+                      if c in data.columns]
+            data = data[_front + [c for c in data.columns if c not in _front]]
             st.dataframe(data, width="content", hide_index=True, column_config=cfg)
             st.download_button("⬇️ CSV", data.to_csv(index=False), f"screener_{market}_{key}.csv",
                                key=f"dl_{key}")
@@ -3546,7 +3712,7 @@ with t4:
                            "_dz": fl[2] if fl else None, "_imb": lv["imbalance_w"] if lv else None,
                            "_as": exs.get("_as"), "_crowd": exs.get("_crowd"), "_rs": exs.get("_rs"),
                            "_ed": exs.get("_ed"), "_ext": ext_atr(cdf, lf, live), "_adx": adx(cdf), "_mos": exs.get("_mos"), "_gq": exs.get("_gq"),
-                           "_news": exs.get("_news"), "_out": (_ol or {}).get("out")}
+                           "_news": exs.get("_news"), "_fc": exs.get("_fc"), "_out": (_ol or {}).get("out")}
                 cv, parts = conviction2(ex_live, long, "MATCH" if sym in now else "WATCH", regime, macro_h)
                 blocked = blocked_tps(lv, entry, tps, long)
                 _rxs = df.loc[df["Symbol"] == sym, "Risk x"] if "Risk x" in df.columns else []
@@ -3666,7 +3832,8 @@ with t4:
                         st.metric("Earnings", exs["Earnings"])
                     if exs.get("Analyst"):
                         st.metric("Analyst rating", exs["Analyst"])
-                    sp.outlook_panel(st, _ol, long)   # [plus-patch]
+                    sp.outlook_panel(st, _ol, long)
+                    _fc_panel(sym, long)   # [plus-patch]
                     if exs.get("News"):
                         st.metric("News sentiment", exs["News"])
                         if exs.get("_newstop"):

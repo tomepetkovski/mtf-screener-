@@ -163,7 +163,7 @@ ANALYST_MIN = {"Hold+": -0.4, "Buy+": 0.4, "Strong Buy": 1.2}
 
 # FOMC decision times (UTC), checked against the Federal Reserve calendar. Add CPI / NFP / token unlocks etc.
 # in the sidebar text box: one event per line, "YYYY-MM-DD HH:MM label" (UTC).
-DEFAULT_MACRO = "2026-10-28 18:00 FOMC decision\n2026-12-09 19:00 FOMC decision"
+DEFAULT_MACRO = "2026-12-09 19:00 FOMC decision"
 
 JOURNAL_DB = os.environ.get("JOURNAL_DB", "signal_journal.db")
 
@@ -2503,6 +2503,16 @@ DRIVER_HELP.update({
     "Quality": "Growth & quality score: growth, margins, ROE, debt, PEG, price strength",
 })
 
+# [patch-v3] listicle / roundup headlines carry no news ("Best and Worst Performers", "Stocks to buy")
+_hs_inner = _headline_sent
+_LISTICLE = re.compile(r"\b(best|worst|top)\b.{0,40}\b(stocks?|performers|picks|etfs?|cryptos?|coins?)\b"
+                       r"|\b(stocks?|etfs?|cryptos?) to (buy|watch|sell|avoid)\b|\bshould you (buy|sell)\b", re.I)
+
+def _headline_sent(text):
+    if _LISTICLE.search(text or ""):
+        return 0.0, 0
+    return _hs_inner(text)
+
 # [plus-patch] outlook component, sentiment v3
 conviction2 = sp.wrap_conviction(conviction2)
 DRIVER_HELP["Outlook"] = "Analog forecast from this symbol's own history, scaled by its proven skill"
@@ -2950,7 +2960,7 @@ def _fc_panel(sym, long):
         return
     try:
         cl = get_closes(_store(), data_src, sym, "1d")
-        f = fcp.forecast(cl if live else (cl or [])[:-1], int(fc_h))
+        f = fc_map.get(sym) or fcp.forecast(cl if live else (cl or [])[:-1], int(fc_h))
     except Exception:
         f = None
     if not f:
@@ -2962,7 +2972,7 @@ def _fc_panel(sym, long):
                    "No proven skill = random walk (expected price ~ today's price).")
     st.caption(f"80% range {fmt(f['lo'])} – {fmt(f['hi'])} · median {fmt(f['median'])} · P(up) {f['p_up'] * 100:.0f}%")
     cov = "n/a" if f["cov"] != f["cov"] else f"{f['cov'] * 100:.0f}%"
-    st.caption(f"Accuracy (walk-forward, {f['n_oos']} tests): direction {f['dir_acc'] * 100:.0f}% "
+    st.caption(f"Accuracy ({_fc_mode(f)}, walk-forward, {f['n_oos']} tests): direction {f['dir_acc'] * 100:.0f}% "
                f"(always-majority {f['base_acc'] * 100:.0f}%) · IC {f['ic']:+.2f} · range coverage {cov} (target 80%) · "
                f"error vs random walk {f['skill'] * 100:+.1f}% → {f['verdict']}")
 
@@ -2990,7 +3000,9 @@ def _pick_cards(frame, n=6):
         tag = f"{grade(int(cv))} · {int(cv)}" if has else ""
         line = ""
         ep = r.get("Exp %")
-        if ep is not None and pd.notna(ep):
+        if ep is not None and pd.notna(ep) and str(r.get("Fcst edge", ""))[:1] == "⚪":
+            line = '<span style="opacity:.6">no proven forecast edge (random walk)</span>'
+        elif ep is not None and pd.notna(ep):
             pu = r.get("P(up) %")
             line = (f'Exp <b class="{"up" if ep >= 0 else "dn"}">{ep:+.1f}%</b> → {fmt(float(r["Exp price"]))}'
                     + (f' · P(up) {pu:.0f}%' if pu is not None and pd.notna(pu) else ""))
@@ -2999,6 +3011,46 @@ def _pick_cards(frame, n=6):
                      f'<div class="pk-p">{fmt(float(r["Price"]))}</div><div class="pk-r">{line}</div></div>')
     st.markdown("#### 🏆 Top setups")
     st.markdown('<div class="pk-row">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+
+# ── [patch-v3] pooled forecast helpers · Graham yield fallback ────────────────
+def _closes_cached(src, s):
+    """Daily closes already downloaded by the scan (no new request)."""
+    with _CACHE_LOCK:
+        hit = _store().get((src, s, "1d"))
+    return None if not hit else hit[1].tolist()
+
+@st.cache_data(ttl=900, show_spinner=False)
+def forecast_rows2(market, src, syms, H, live, universe):
+    """Pooled forecast: one model trained on every cached daily series of the universe, applied to `syms`."""
+    store = _store()
+    cm = {}
+    for s in universe:
+        cl = _closes_cached(src, s)
+        if cl and len(cl) >= 260:
+            cm[s] = cl if live else cl[:-1]
+    pool = fcp.build_pool(cm, H) if len(cm) >= 40 else None
+
+    def one(s):
+        try:
+            cl = get_closes(store, src, s, "1d")
+            return s, fcp.forecast(cl if live else (cl or [])[:-1], H, pool=pool, sym=s)
+        except Exception:
+            return s, None
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return {s: f for s, f in ex.map(one, syms) if f}
+
+def _fc_mode(f):
+    return f"pooled over {f.get('n_sym')} symbols" if f.get("mode") == "pooled" else "this symbol only"
+
+def _aaa_fb():
+    """AAA yield estimate when FRED is unreachable: US10Y + 0.9 (rounded to 0.05), else 5.0."""
+    try:
+        v = macro_snapshot().get("US10Y")
+        if v:
+            return round((v[0] + 0.9) * 20) / 20
+    except Exception:
+        pass
+    return 5.0
 
 # ── [readiness-patch] overrides: later definitions replace the earlier ones ──
 scan_symbol = mr.scan_symbol
@@ -3070,23 +3122,25 @@ if is_stocks:
         fh_key = st.secrets["FINNHUB_KEY"]
     except Exception:
         fh_key = st.sidebar.text_input("Finnhub API key (free): analyst ratings + earnings dates", type="password")
+    if not fh_key:
+        st.sidebar.info("Graham, quality and the fundamental filters need a free Finnhub key (finnhub.io).")
     st.sidebar.subheader("💎 Graham fair value")
-    graham_on = st.sidebar.toggle("Graham fair value (needs Finnhub key)", True,
+    graham_on = st.sidebar.toggle("Graham fair value (needs Finnhub key)", True, disabled=not fh_key,
                                   help="V = EPS x (8.5 + 2g) x 4.4 / Y. Designed for stable, profitable companies.")
     g_strict = st.sidebar.toggle("Stricter formula (7 + g)", False)
     g_cap = st.sidebar.slider("Max growth g (%)", 5, 25, 15)
     _aaa = aaa_yield()
-    aaa_y = st.sidebar.number_input("AAA corporate yield Y (%)", 1.0, 15.0, float(_aaa or 5.0), 0.05,
+    aaa_y = st.sidebar.number_input("AAA corporate yield Y (%)", 1.0, 15.0, float(_aaa or _aaa_fb()), 0.05,
                                     help="Auto-filled from FRED (DAAA) when reachable; edit to override.")
-    st.sidebar.caption("FRED DAAA: " + (f"{_aaa:.2f}%" if _aaa else "unavailable, using manual value"))
+    st.sidebar.caption("FRED DAAA: " + (f"{_aaa:.2f}%" if _aaa else "unavailable: estimated as US10Y + 0.9, edit the field above"))
 
     st.sidebar.subheader("🌱 Growth & quality screen")
-    q_on = st.sidebar.toggle("Growth & quality score (needs Finnhub key)", True,
+    q_on = st.sidebar.toggle("Growth & quality score (needs Finnhub key)", True, disabled=not fh_key,
                              help="Fundamentals: growth, margins, ROE, debt, PEG, price strength. Same API call as Graham (cached).")
-    q_min = st.sidebar.slider("Hide MATCH/WATCH with GQ score below (0 = off)", 0, 90, 0, 5)
-    q_profit = st.sidebar.toggle("Only profitable companies (EPS > 0)", False)
-    q_grow = st.sidebar.toggle("Only companies with growing revenue (TTM YoY > 0)", False)
-    q_maxde = st.sidebar.number_input("Max debt / equity (0 = off)", 0.0, 10.0, 0.0, 0.25)
+    q_min = st.sidebar.slider("Hide MATCH/WATCH with GQ score below (0 = off)", 0, 90, 0, 5, disabled=not fh_key)
+    q_profit = st.sidebar.toggle("Only profitable companies (EPS > 0)", False, disabled=not fh_key)
+    q_grow = st.sidebar.toggle("Only companies with growing revenue (TTM YoY > 0)", False, disabled=not fh_key)
+    q_maxde = st.sidebar.number_input("Max debt / equity (0 = off)", 0.0, 10.0, 0.0, 0.25, disabled=not fh_key)
 else:
     req_oi = st.sidebar.toggle("Only OI rising with price up", False)
 
@@ -3257,7 +3311,7 @@ if extras_on:
                 st.caption(f"Outlook / sentiment skipped: {e}")
     if fc_on and fcp is not None and extra:
         try:
-            fc_map = forecast_rows(market, data_src, tuple(extra.keys()), int(fc_h), bool(live))
+            fc_map = forecast_rows2(market, data_src, tuple(extra.keys()), int(fc_h), bool(live), tuple(df["Symbol"])[:600])
         except Exception as e:
             fc_map = {}
             st.caption(f"Forecast skipped: {e}")
@@ -3453,6 +3507,9 @@ if regime:
                         {"RISK-ON": "g", "CAUTION": "y", "RISK-OFF": "r"}[regime["state"]]))
 if macro_next:
     _chips.append(_chip(f"📅 {macro_next[1]} · {macro_next[0]:.0f}h", "y"))
+elif next_macro(macro_events, 24 * 14):
+    _m2 = next_macro(macro_events, 24 * 14)
+    _chips.append(_chip(f"📅 {_m2[1]} · {_m2[0] / 24:.0f}d"))
 _chips.append(_chip("⏱ live bars" if live else "⏱ closed bars"))
 if AI_ON:
     try:
@@ -3462,6 +3519,17 @@ if AI_ON:
     _chips.append(_chip("🤖 AI gate open" if _gate else "🤖 AI still learning", "g" if _gate else "y"))
 st.markdown('<div class="chips">' + "".join(_chips) + f'<span class="upd">Updated {_upd}</span></div>',
             unsafe_allow_html=True)
+try:                                   # data-age chip: browsers pause timers in background tabs
+    import streamlit.components.v1 as _cv1
+    _lim = (max(10, 2 * int(refresh)) * 60000) if refresh else 0
+    _cv1.html("""<div id="a" style="font:600 12px sans-serif;color:#94a3b8"></div><script>
+const t0=%d, lim=%d;
+function u(){const d=Date.now()-t0, m=Math.floor(d/60000), e=document.getElementById('a'), st=lim>0&&d>lim;
+e.textContent='Data age: '+m+' min'+(st?' - STALE: reload the page (background tabs pause auto-refresh)':'');
+e.style.color=st?'#ef4444':'#94a3b8';}
+u(); setInterval(u, 20000);</script>""" % (int(time.time() * 1000), _lim), height=26)
+except Exception:
+    pass
 try:
     _pick_cards(match)
 except Exception:
@@ -3586,7 +3654,7 @@ if long_bias and "GQ score" in df.columns:
                        "candidates, check the company yourself, and size positions for being wrong. "
                        "The journal tests the 'Quality' component once you have 100+ closed signals.")
 # ── [readiness-patch] Readiness radar: what is about to flip, in which direction ──
-with st.expander("🎯 Readiness radar: setups about to flip (before they become MATCH)", expanded=True):
+with st.expander("🎯 Readiness radar: setups about to flip (before they become MATCH)", expanded=False):
     _q1, _q2, _q3 = st.columns(3)
     _rmin = _q1.slider("Min readiness", 20, 95, 55, 5, key="rdy_min")
     _rside = _q2.selectbox("Side", ["Both", "Long", "Short"], key="rdy_side")

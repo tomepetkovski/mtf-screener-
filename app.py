@@ -860,7 +860,7 @@ def aaa_yield():
 def graham_inputs(sym, key):
     """{'eps': TTM EPS, 'g': EPS growth % (5Y -> 3Y -> TTM YoY)} from Finnhub; cached 24h."""
     store = _store()
-    k = ("__gm2__", sym)
+    k = ("__gm4__", sym)
     with _CACHE_LOCK:
         hit = store.get(k)
     if hit and time.time() - hit[0] < 86400:
@@ -873,6 +873,14 @@ def graham_inputs(sym, key):
     first = lambda *ks: next((m[x] for x in ks if m.get(x) is not None), None)
     res = {"eps": first("epsTTM", "epsInclExtraItemsTTM"),
            "g": first("epsGrowth5Y", "epsGrowth3Y", "epsGrowthTTMYoy"),
+           "fcf": first("freeCashFlowTTM", "freeCashFlowAnnual", "freeCashFlow"),
+           "ocf": first("operatingCashFlowTTM", "operatingCashFlow"),
+           "mktcap": first("marketCapitalization", "marketCap"),
+           "debt": first("totalDebtQuarterly", "totalDebt"),
+           "cash": first("cashAndCashEquivalentsQuarterly", "cashAndCashEquivalents"),
+           "sh": first("sharesOutstanding", "sharesOutstandingAnnual"),
+           "beta": first("beta",),
+           "int_exp": first("interestExpenseTTM", "interestExpense"),
            **{k_: first(*v_) for k_, v_ in Q_FIELDS.items()}}
     with _CACHE_LOCK:
         store[k] = (time.time(), res)
@@ -892,6 +900,64 @@ def graham_label(v, price, gg, g_missing=False):
     icon = ("🟢🟢" if mos >= 30 else "🟢" if mos >= 20 else "🟡" if mos > 0
             else "➖" if mos > -25 else "🔴")
     return f"{icon} MoS {mos:+.0f}% (g {gg:.0f}%{'*' if g_missing else ''})", mos
+
+def _dcf_fv(fcf0, g0, gt, r, years=5):
+    """Enterprise value: FCF growing g0->gt linearly over `years`, then Gordon terminal."""
+    pv, f = 0.0, float(fcf0)
+    for i in range(1, years + 1):
+        f *= 1 + g0 + (gt - g0) * (i - 1) / (years - 1)
+        pv += f / (1 + r) ** i
+    return pv + (f * (1 + gt) / (r - gt)) / (1 + r) ** years
+
+def wacc_build(gi, y):
+    """WACC build-up -> (wacc, ke, kd) or None.
+    CAPM cost of equity: rf = AAA yield, beta from metric (def 1.0, clamped), ERP 5.5%.
+    Cost of debt: actual interestExpense/debt if available else rf + 2.5% spread; 21% tax shield.
+    Weights: market cap vs net debt (market-value basis); all-equity -> WACC = Ke."""
+    try:
+        rf = (y or 5.0) / 100.0
+        b = gi.get("beta")
+        beta = min(max(float(b), 0.4), 2.5) if b and np.isfinite(b) else 1.0
+        ke = rf + beta * 0.055
+        debt, cash = gi.get("debt") or 0, gi.get("cash") or 0
+        ie = gi.get("int_exp")
+        kd = (ie / debt) if (ie and debt > 0) else rf + 0.025
+        kd = min(max(kd, 0.02), 0.15)
+        eq, nd = gi.get("mktcap") or 0, max(debt - cash, 0)
+        if eq > 0 and nd > 0:
+            we, wd = eq / (eq + nd), nd / (eq + nd)
+            wacc = we * ke + wd * kd * (1 - 0.21)
+        else:
+            wacc = ke
+        return min(max(wacc, 0.06), 0.25), ke, kd
+    except Exception:
+        return None
+
+def dcf_value(gi, price, y):
+    """Scenario DCF -> (expected FV/sh, MoS %, buy@30%MoS, bull FV, bear FV, WACC, P(undervalued)) or None.
+    Bull/base/bear FCF growth (+5/-5pp around fundamentals, capped) with matching WACC (+/-1.5pp)
+    and terminal growth (3.5/3/2%). Weighted 25/50/25 -> probability-weighted fair value."""
+    fcf = gi.get("fcf") or (gi.get("ocf") or 0) * 0.7
+    if not fcf or fcf <= 0 or not price or price <= 0:
+        return None
+    g = gi.get("g")
+    g0 = 0.0 if g is None else min(max(g / 100.0, 0.0), 0.15)
+    wb = wacc_build(gi, y)
+    wacc = wb[0] if wb else max((y or 5.0) / 100.0 + 0.05, 0.08)
+    nd = max((gi.get("debt") or 0) - (gi.get("cash") or 0), 0)
+    sh = gi.get("sh") or ((gi.get("mktcap") or 0) / price if gi.get("mktcap") else None)
+    if not sh or sh <= 0:
+        return None
+    def fv(g_init, g_term, r):
+        return max(_dcf_fv(fcf, g_init, g_term, r) - nd, 0) / sh
+    bull = fv(min(g0 + 0.05, 0.20), 0.035, wacc - 0.01)
+    base = fv(g0, 0.03, wacc)
+    bear = fv(max(g0 - 0.05, -0.02), 0.02, wacc + 0.015)
+    exp_v = 0.25 * bull + 0.5 * base + 0.25 * bear
+    if exp_v <= 0:
+        return None
+    p_pos = sum(w for w, v in ((0.25, bull), (0.5, base), (0.25, bear)) if price < v)
+    return exp_v, (1 - price / exp_v) * 100, exp_v * 0.70, bull, bear, wacc, p_pos
 
 # ── Growth & Quality score (stocks) ──────────────────────────────────────────
 # Canonical name -> Finnhub /stock/metric keys, first one present wins. Missing metrics are skipped.
@@ -2006,7 +2072,7 @@ def journal_plan(cdf, long, live, atr_mult, rr):
             "bar_t": int(pd.Timestamp(d["t"].iloc[-1]).timestamp() * 1000)}
 
 def extras_json(ex, regime):
-    keys = ("Breakout", "Crash", "Flow", "OI", "Book", "Funding", "L/S", "Crowding", "Earnings", "Analyst", "Turn", "Graham", "GQ", "News", "Outlook")
+    keys = ("Breakout", "Crash", "Flow", "OI", "Book", "Funding", "L/S", "Crowding", "Earnings", "Analyst", "Turn", "Graham", "GQ", "News", "Outlook", "DCF MoS")
     d = {k: ex.get(k) for k in keys if ex.get(k) is not None}
     for k in ("RS 1w %", "RS 4w %"):
         if ex.get(k) is not None:
@@ -2402,6 +2468,13 @@ def enrich_rows(market, src, syms, tf, n_break, vol_mult, live, oi_lb, fh_key, l
             v, gg = gv
             res[s]["Graham"], res[s]["_mos"] = graham_label(v, px, gg, gi["g"] is None)
             res[s]["Graham V"], res[s]["MoS %"], res[s]["_gv"] = round(v, 2), round(res[s]["_mos"], 1), v
+            dcf = dcf_value(gi, px, aaa_y)
+            if dcf:
+                res[s]["DCF V"], res[s]["DCF MoS"], res[s]["MoS px"] = round(dcf[0], 2), round(dcf[1], 1), round(dcf[2], 2)
+                res[s]["DCF bull"], res[s]["DCF bear"] = round(dcf[3], 2), round(dcf[4], 2)
+                res[s]["DCF info"] = f"WACC {dcf[5]*100:.1f}% · P(below FV) {dcf[6]*100:.0f}%"
+                res[s]["_dmos"] = dcf[1]
+                res[s]["_mos"] = round((res[s]["_mos"] + dcf[1]) / 2, 1)   # blended Graham+DCF margin of safety
     if stocks and fh_key and q_on:
         n_q = 0
         for s in syms:
@@ -2499,7 +2572,7 @@ def conviction2(ex, long, status, regime, macro_h=None):
 DRIVER_HELP.update({
     "Extend": "Distance from fast EMA in ATR: pullbacks score, chasing (>3 ATR) is penalised",
     "Trend": "ADX: trending (>=25) helps, chop (<15) hurts",
-    "Value": "Graham fair value: cheap vs V helps longs, expensive helps shorts (weak weight)",
+    "Value": "Graham + DCF margin of safety blended: cheap vs fair value helps longs, expensive helps shorts",
     "Quality": "Growth & quality score: growth, margins, ROE, debt, PEG, price strength",
 })
 
@@ -3329,10 +3402,10 @@ if extras_on:
     except Exception:
         regime = None
     for col in ("Breakout", "Crash", "Flow", "OI", "Book", "Funding", "L/S", "Crowding",
-                "RS 1w %", "RS 4w %", "Earnings", "Analyst", "Turn", "Graham", "Graham V", "MoS %", "GQ", "GQ score", "Rev g %", "Flags", "News", "Outlook", "Buzz"):
+                "RS 1w %", "RS 4w %", "Earnings", "Analyst", "Turn", "Graham", "Graham V", "MoS %", "DCF V", "DCF MoS", "MoS px", "DCF bull", "DCF bear", "DCF info", "GQ", "GQ score", "Rev g %", "Flags", "News", "Outlook", "Buzz"):
         if any(col in v for v in extra.values()):
             df[col] = df["Symbol"].map(lambda s, c=col: extra.get(s, {}).get(c))
-    for col in ("Crash", "RS 1w %", "RS 4w %", "Graham V", "MoS %", "GQ score", "Rev g %"):
+    for col in ("Crash", "RS 1w %", "RS 4w %", "Graham V", "MoS %", "DCF V", "DCF MoS", "MoS px", "DCF bull", "DCF bear", "GQ score", "Rev g %"):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
     if extra:
@@ -3612,7 +3685,7 @@ if "AI P(win)" in df.columns:
     cfg["AI P(win)"] = st.column_config.ProgressColumn("AI P(win)", min_value=0, max_value=100, format="%.0f%%")
     cfg["AI EV (R)"] = st.column_config.NumberColumn("AI EV (R)", format="%+.2f")
 for _c in ("Breakout", "Flow", "OI", "Book", "Funding", "L/S", "Crowding", "Earnings", "Analyst",
-               "RS 1w %", "RS 4w %", "Turn", "Graham", "GQ", "Flags", "News", "Outlook"):
+               "RS 1w %", "RS 4w %", "Turn", "Graham", "GQ", "Flags", "News", "Outlook", "DCF info"):
         if _c in df.columns and _c not in cfg:
             cfg[_c] = st.column_config.TextColumn(_c)
 
@@ -3909,6 +3982,12 @@ with t4:
                     if exs.get("Graham") and exs["Graham"] not in ("n/a", "limit"):
                         st.metric("Graham fair value", fmt(exs["_gv"]) if exs.get("_gv") else exs["Graham"],
                                   exs["Graham"] if exs.get("_gv") else None, delta_color="off")
+                    if exs.get("DCF V"):
+                        st.metric("DCF fair value (prob-weighted)", fmt(exs["DCF V"]),
+                                  f"MoS {exs['DCF MoS']:+.0f}% · buy ≤ {fmt(exs['MoS px'])} for 30% MoS",
+                                  delta_color="off")
+                        _rng = f"bear {fmt(exs['DCF bear'])} – bull {fmt(exs['DCF bull'])}"
+                        st.caption(f"🎯 {_rng} · {exs.get('DCF info', '')}")
                     if exs.get("GQ") and exs["GQ"] not in ("n/a", "limit"):
                         st.metric("Growth & quality", exs["GQ"])
                         if exs.get("Flags") and exs["Flags"] != "-":
